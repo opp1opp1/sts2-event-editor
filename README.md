@@ -191,7 +191,11 @@ curl -s "$B/repair/workspaces/SomeMod/images/preview?id=res://SomeMod/art/relic.
 
 打開遊戲裡裝的模組後，左邊清單會從反編譯出來的程式和 `pck` 的翻譯檔認出：
 
-- **卡片、遺物、事件、能力、藥水**：類別繼承自遊戲的 `CardModel`、`RelicModel`、`EventModel`、`PowerModel`、`PotionModel`（直接繼承，或經過 BaseLib 的 `CustomCardModel` 之類、模組自己的抽象類別都可以）。名稱和說明從 `pck` 的 `localization/<語言>/cards.json` 等檔案用 BaseLib 的 ID（`前綴-大寫底線名`）對上，圖片用名字對上。
+- **卡片、遺物、事件、能力、藥水**：類別繼承自遊戲的 `CardModel`、`RelicModel`、`EventModel`、`PowerModel`、`PotionModel`（直接繼承，或經過 BaseLib 的 `CustomCardModel` 之類、模組自己的抽象類別都可以）。名稱和說明從 `pck` 的 `localization/<語言>/cards.json` 等檔案用 BaseLib 的 ID（`前綴-大寫底線名`）對上。
+- **圖片配對**，依序：
+  1. 程式碼裡寫的圖片路徑，例如 `CustomPortraitPath => "res://Xueli/art/start.png"`；模組自己的父類別用 `$"res://…/{GetType().Name}.png"` 組出來的也算。
+  2. 名字：類別名稱（去掉 `Card`、`Relic`、`Potion` 等字尾）、ID、各語言的名稱，大小寫、底線、`_big`／`_small` 之類的字尾都不拘，所以 `SwordOfHumanityCard` 對得到 `sword_of_humanity.png`、`SwordOfHumanity_big.png` 或 `人理之剑.png`。
+  3. 都對不上時，編輯區會說明原因、列出名字接近的圖，也可以「從全部圖片挑一張」手動配對（只記在編輯器裡，不會改模組）。左邊清單沒配到圖的標「沒圖」，沒選任何項目時會顯示這個模組的配對率。
 - **能改的數字**：程式裡寫死的值，例如卡片費用、`new DamageVar(12m, …)`、`new PowerVar<StrengthPower>(2m)`、`new DynamicVar("Gold", 15m)`、`UpgradeValueBy(4m)`、`EnergyCost.UpgradeBy(-1)`。改完要編譯。
 - **能改的文字**：每種語言的名稱、說明、風味文字、事件的頁面和選項。說明裡的 `{Damage}` 之類是遊戲代入數字的位置，改數字後會跟著變。文字和換的圖一起寫進新的 `pck`，不用編譯。
 - **只有文字的項目**：`pck` 翻譯檔裡有、程式裡對不上的卡片或遺物（例如只有 pck 沒有 dll 的模組），只能改文字。

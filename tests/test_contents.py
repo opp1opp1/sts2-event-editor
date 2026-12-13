@@ -334,6 +334,105 @@ def _proj(dirp: Path, name: str, src: str, refs: list[Path]):
     return dirp / "bin" / f"{name}.dll"
 
 
+XUELI = """namespace Xueli.Scripts.Cards;
+
+public abstract class XueliCard : CustomCardModel
+{
+\tprotected XueliCard(int c, CardType t, CardRarity r, TargetType tt)
+\t\t: base(c, t, r, tt)
+\t{
+\t}
+
+\tpublic override string CustomPortraitPath => $"res://Xueli/images/portraits/{GetType().Name}.png";
+}
+
+public sealed class SwordOfHumanityCard : XueliCard
+{
+\tpublic SwordOfHumanityCard()
+\t\t: base(3, CardType.Attack, CardRarity.Ancient, TargetType.AnyEnemy)
+\t{
+\t}
+}
+
+public sealed class IHaveStartedCard : CustomCardModel
+{
+\tpublic override string CustomPortraitPath => "res://Xueli/art/fate/start_art.png";
+
+\tpublic IHaveStartedCard()
+\t\t: base(1, CardType.Skill, CardRarity.Rare, TargetType.Self)
+\t{
+\t}
+}
+
+public sealed class AmberSundaePotion : CustomPotionModel
+{
+\tpublic override PotionRarity Rarity => PotionRarity.Uncommon;
+}
+
+public sealed class MysteryCard : CustomCardModel
+{
+\tpublic MysteryCard()
+\t\t: base(0, CardType.Skill, CardRarity.Common, TargetType.Self)
+\t{
+\t}
+}
+"""
+
+
+def test_image_matching():
+    """Pictures found by name in any spelling, by paths written in the code (also
+    built in the mod's own base class), picked by hand, and why when none matched."""
+    d = workspace.ws_dir(settings.data_dir, "Xueli")
+    (d / "original").mkdir(parents=True)
+    im = _png(Image.new("RGBA", (32, 32), (255, 0, 0, 255)))
+    files = {"res://Xueli/localization/zhs/cards.json": json.dumps({
+        "XUELI-SWORD_OF_HUMANITY_CARD.title": "人理之剑", "XUELI-I_HAVE_STARTED_CARD.title": "我已启动",
+        "XUELI-MYSTERY_CARD.title": "谜"}, ensure_ascii=False).encode(),
+        "res://Xueli/localization/zhs/potions.json": json.dumps({"XUELI-AMBER_SUNDAE_POTION.title": "琥珀圣代"}, ensure_ascii=False).encode()}
+    for name in ("images/portraits/SwordOfHumanityCard.png", "images/portraits/Other.png", "art/fate/start_art.png",
+                 "images/potions/AmberSundae_big.png", "images/misc/mistery.png", "images/ui/frame.png", "images/cards/我已启动_.png"):
+        files["res://Xueli/" + name] = im
+    P.make_pack(d / "original" / "Xueli.pck", files)
+    (d / "src" / "Xueli.Scripts.Cards").mkdir(parents=True)
+    (d / "src" / "Xueli.Scripts.Cards" / "Cards.cs").write_text(XUELI, encoding="utf-8")
+    workspace.save_state(d, {"id": "Xueli", "mod": {"id": "Xueli", "name": "xueli", "source": "local", "path": str(TMP / "x"),
+                                                     "pck": "Xueli.pck", "dll": "x.dll"},
+                             "code": True, "dll_name": "Xueli.dll", "history": [], "status": "imported"})
+    C = contents.scan(d, workspace.load_state(d))
+    items = {x["id"]: x for x in C["items"]}
+    sw = items["card:SwordOfHumanityCard"]
+    assert sw["images"] == ["res://Xueli/images/portraits/SwordOfHumanityCard.png"] and sw["image_src"] == "code", sw
+    st_ = items["card:IHaveStartedCard"]   # the path in its code wins over its Chinese title
+    assert st_["images"] == ["res://Xueli/art/fate/start_art.png"] and st_["image_src"] == "code", st_
+    am = items["potion:AmberSundaePotion"]
+    assert am["images"] == ["res://Xueli/images/potions/AmberSundae_big.png"] and am["image_src"] == "name", am
+    my = items["card:MysteryCard"]
+    assert my["images"] == [] and my["image_guess"][0] == "res://Xueli/images/misc/mistery.png", my
+    assert "MysteryCard" in my["image_note"] and "7 張圖" in my["image_note"], my["image_note"]
+    assert C["image_stats"] == {"items": 4, "matched": 3, "pictures": 7, "code": 2, "name": 1, "manual": 0}, C["image_stats"]
+    # a picture named by the item's title
+    src = d / "src" / "Xueli.Scripts.Cards" / "Cards.cs"
+    src.write_text(XUELI.replace('\tpublic override string CustomPortraitPath => "res://Xueli/art/fate/start_art.png";\n', ""), encoding="utf-8")
+    it = contents.find(d, workspace.load_state(d), "card:IHaveStartedCard")
+    assert it["images"] == ["res://Xueli/images/cards/我已启动_.png"] and it["image_src"] == "name", it
+    src.write_text(XUELI, encoding="utf-8")
+    # pick by hand, then back to automatic
+    r = ok(c.post("/api/repair/workspaces/Xueli/contents/images", json={"item": "card:MysteryCard", "images": ["res://Xueli/images/misc/mistery.png"]}))
+    assert r["item"]["images"] == ["res://Xueli/images/misc/mistery.png"] and r["item"]["image_src"] == "manual" and not r["item"]["image_note"]
+    assert workspace.load_state(d)["image_links"] == {"card:MysteryCard": ["res://Xueli/images/misc/mistery.png"]}
+    r = c.post("/api/repair/workspaces/Xueli/contents/images", json={"item": "card:MysteryCard", "images": ["res://nope.png"]})
+    assert r.status_code == 400 and "沒有這張圖" in r.json()["detail"]
+    r = ok(c.post("/api/repair/workspaces/Xueli/contents/images", json={"item": "card:MysteryCard", "images": None}))
+    assert r["item"]["image_src"] == "" and "image_links" not in workspace.load_state(d)
+    # a picked picture that left the pck is dropped, not shown broken
+    contents.link_images(d, "card:SwordOfHumanityCard", ["res://Xueli/images/ui/frame.png"])
+    st = workspace.load_state(d)
+    st["image_links"]["card:SwordOfHumanityCard"].append("res://Xueli/gone.png")
+    workspace.save_state(d, st)
+    assert contents.find(d, workspace.load_state(d), "card:SwordOfHumanityCard")["images"] == ["res://Xueli/images/ui/frame.png"]
+    print("ok test_image_matching")
+
+
 def test_real_decompile():
     if not (DOTNET and ILSPY):
         print("SKIP test_real_decompile (needs dotnet and ilspycmd)")
@@ -364,5 +463,6 @@ if __name__ == "__main__":
     test_scan_and_edit()
     test_rest()
     test_pck_only()
+    test_image_matching()
     test_real_decompile()
     print("ALL OK")

@@ -203,23 +203,154 @@ def _kind_from_file(fname: str) -> str:
 
 # ------------------------------------------------------------------ pictures
 
-def _image_tokens(cls: str, loc_id: Optional[str]) -> set[str]:
-    t = {cls.lower(), to_upper_snake(cls).lower()}
+IMG_EXT_RE = re.compile(r"\.(png|jpe?g|webp|svg|tga|bmp|tres|ctex)$")
+STR_RE = re.compile(r'(\$@|@\$|\$|@)?"((?:[^"\\\n]|\\.)*)"')
+KIND_SUFFIX = re.compile(r"(card|relic|potion|power|event|model)$")
+IMG_AFFIX = re.compile(r"(?:[_\-. ](?:big|small|outline|atlas|portrait|icon|art|image|img|hd|lg|sm|\d+x\d*))+$")
+IMG_PREFIX = re.compile(r"^(?:card|relic|potion|power|event|icon|portrait)[_\-]")
+GENERIC_STEMS = {"portrait", "icon", "image", "img", "art", "big", "small", "main", "card", "relic", "potion", "power", "event", "default", "base"}
+IMAGE_SRC_TXT = {"code": "程式碼裡寫的路徑", "name": "名字相同", "manual": "你手動選的"}
+
+
+def _compact(s: str) -> str:
+    return re.sub(r"[\W_]", "", s.lower())
+
+
+def _long_enough(k: str) -> bool:
+    """Latin names need 4 letters to mean anything; 2 Chinese/Japanese characters do."""
+    return len(k) >= (4 if k.isascii() else 2)
+
+
+def _name_keys(cls: str, loc_id: Optional[str], text: Optional[dict] = None) -> set[str]:
+    """Compact forms of the item's names: IronHeartCard, IRON_HEART_CARD, COOLMOD-IRON_HEART,
+    and its titles in every language (pictures named 人理之剑.png or sword_of_humanity.png)."""
+    raw = {cls}
     if loc_id:
-        tail = re.split(r"[-]", loc_id, maxsplit=1)[-1]
-        t |= {tail.lower(), loc_id.lower()}
-    return {x for x in t if len(x) >= 3}
+        raw.add(loc_id.split("-", 1)[-1])
+    for rows in (text or {}).values():
+        raw |= {r["original"] for r in rows if r["field"] == "title" and r.get("original")}
+    keys = set()
+    for r in raw:
+        c = _compact(r)
+        keys |= {c, KIND_SUFFIX.sub("", c)}
+    return {k for k in keys if _long_enough(k)}
 
 
-def _images_for(tokens: set[str], images: list[dict]) -> list[str]:
+def _image_index(images: list[dict]) -> list[dict]:
+    """Per picture: its path without res://, path without extension, and compact name keys."""
     out = []
     for it in images:
-        base = Path(it.get("label") or it["id"]).stem.lower()
-        base = re.sub(r"\.(png|jpg|jpeg|webp)$", "", base)
-        stem = re.sub(r"_(big|small|outline|atlas|portrait)$", "", base)
-        if stem in tokens or base in tokens:
-            out.append(it["id"])
+        path = it["id"].replace("res://", "", 1)
+        low = path.lower()
+        stem_path = IMG_EXT_RE.sub("", low)
+        parts = stem_path.split("/")
+        stem = parts[-1]
+        keys = set()
+        for st in {stem, IMG_AFFIX.sub("", stem), IMG_PREFIX.sub("", stem), IMG_PREFIX.sub("", IMG_AFFIX.sub("", stem))}:
+            c = _compact(st)
+            if c in GENERIC_STEMS or not _long_enough(c) and len(c) < 3:
+                if len(parts) > 1:      # .../iron_heart/portrait.png: the folder names it
+                    keys.add(_compact(parts[-2]))
+                continue
+            keys |= {c, KIND_SUFFIX.sub("", c)}
+        out.append({"id": it["id"], "path": low, "stem_path": stem_path, "keys": {k for k in keys if len(k) >= 3 or not k.isascii() and len(k) >= 2},
+                    "stem": stem})
     return out
+
+
+def _code_strings(text: str, spans: list[tuple[int, int]]) -> list[str]:
+    out = []
+    for a, b in spans:
+        for m in STR_RE.finditer(text, a, b):
+            v = m.group(2)
+            if "/" not in v and not IMG_EXT_RE.search(v.lower()):
+                continue
+            if "$" in (m.group(1) or ""):
+                v = re.sub(r"\{[^{}]*\}", "\x00", v)   # interpolation hole
+            out.append(v.lower().replace("res://", "", 1).lstrip("/"))
+    return out
+
+
+def _images_from_code(strings: list[str], index: list[dict], keys: set[str]) -> list[str]:
+    hits: list[str] = []
+    for s in strings:
+        if "\x00" in s:
+            if len(s.replace("\x00", "")) < 4:
+                continue
+            pat = re.compile("(?:^|.*/)" + ".*".join(re.escape(x) for x in s.split("\x00"))
+                             + ("" if IMG_EXT_RE.search(s) else r"(\.[a-z]+)?") + "$")
+            found = [x for x in index if pat.match(x["path"])]
+            near = [x for x in found if x["keys"] & keys]
+            found = near or (found if len(found) == 1 else [])
+        elif IMG_EXT_RE.search(s):
+            found = [x for x in index if x["path"] == s or x["path"].endswith("/" + s)]
+        else:
+            s2 = s.rstrip("/")
+            found = [x for x in index if x["stem_path"] == s2 or x["stem_path"].endswith("/" + s2)]
+        hits += [x["id"] for x in found if x["id"] not in hits]
+    return hits
+
+
+def _grams(k: str) -> set[str]:
+    k = f"^{k}$"
+    n = 3 if k.isascii() else 2
+    return {k[i:i + n] for i in range(len(k) - n + 1)}
+
+
+_GRAM_CACHE: dict[int, dict] = {}
+
+
+def _gram_map(index: list[dict]) -> dict:
+    """three-letter piece -> {(picture id, key)}; built once per picture list."""
+    m = _GRAM_CACHE.get(id(index))
+    if m is None or m.get("\x00") is not index:
+        m = {"\x00": index}
+        for x in index:
+            for xk in x["keys"]:
+                for g in _grams(xk):
+                    m.setdefault(g, set()).add((x["id"], xk))
+        _GRAM_CACHE.clear()
+        _GRAM_CACHE[id(index)] = m
+    return m
+
+
+def _match_images(keys: set[str], strings: list[str], index: list[dict], links: dict, item_id: str) -> dict:
+    """{"images": [...], "image_src": code|name|manual|"", "image_guess": [...]} for one item."""
+    if item_id in links:
+        have = {x["id"] for x in index}
+        return {"images": [i for i in links[item_id] if i in have], "image_src": "manual", "image_guess": []}
+    found = _images_from_code(strings, index, keys) if strings else []
+    if found:
+        return {"images": found, "image_src": "code", "image_guess": []}
+    found = [x["id"] for x in index if x["keys"] & keys]
+    if found:
+        return {"images": found, "image_src": "name", "image_guess": []}
+    # nothing: offer the closest names (shared three-letter pieces)
+    scores: dict[str, float] = {}
+    for k in keys:
+        kg = _grams(k)
+        if not kg:
+            continue
+        shared: dict[tuple[str, str], int] = {}
+        for g in kg:
+            for ref in _gram_map(index).get(g, ()):
+                shared[ref] = shared.get(ref, 0) + 1
+        for (iid, xk), n in shared.items():
+            dice = 2 * n / (len(kg) + len(_grams(xk)))
+            if dice > scores.get(iid, 0):
+                scores[iid] = dice
+    scored = sorted(((v, i) for i, v in scores.items() if v >= 0.5), key=lambda t: -t[0])
+    return {"images": [], "image_src": "", "image_guess": [i for _, i in scored[:6]]}
+
+
+def _image_note(item: dict, n_images: int) -> str:
+    if item["images"] or item["kind"] == "other":
+        return ""
+    if not n_images:
+        return "這個模組的 pck 裡沒有圖片，美術可能放在別的檔案或模組裡。"
+    names = sorted({item["class"], (item.get("loc_id") or "").split("-", 1)[-1]} - {""})
+    return (f"pck 裡 {n_images} 張圖都沒有叫 {'、'.join(names)} 的，程式碼裡也沒找到寫死的圖片路徑"
+            "（可能是從設定檔或別的類別算出來的）。可以從下面挑一張配對。")
 
 
 # ------------------------------------------------------------------ public
@@ -233,6 +364,8 @@ def scan(d: Path, st: dict) -> dict:
         images = art.ws_images(d, st)["images"]
     except Exception:  # noqa: BLE001 - pictures are optional here
         images = []
+    index = _image_index(images)
+    links = st.get("image_links") or {}
     items: list[dict] = []
     used: set[str] = set()
     src = workspace.src_dir(d)
@@ -247,7 +380,7 @@ def scan(d: Path, st: dict) -> dict:
             if not kind:
                 if terminal.endswith("Model") or c["base"].endswith("Model"):
                     items.append({"id": f"other:{c['name']}", "kind": "other", "class": c["name"], "base": terminal,
-                                  "file": c["file"], "numbers": [], "text": {}, "images": []})
+                                  "file": c["file"], "numbers": [], "text": {}, "images": [], "image_src": "", "image_guess": []})
                 continue
             text = texts.setdefault(c["file"], (src / c["file"]).read_text(encoding="utf-8-sig", errors="replace"))
             nums, info = _numbers(text, c)
@@ -256,10 +389,19 @@ def scan(d: Path, st: dict) -> dict:
             lid = _match_id(c["name"], kind, loc)
             if lid:
                 used.add(lid)
-            items.append({"id": f"{kind}:{c['name']}", "kind": kind, "class": c["name"], "base": terminal,
-                          "file": c["file"], "numbers": nums, "info": info, "loc_id": lid or "",
-                          "text": _text_view(lid, loc.get(lid), edits) if lid else {},
-                          "images": _images_for(_image_tokens(c["name"], lid), images)})
+            strings = _code_strings(text, [c["body"]])
+            seen, base = set(), c["base"]
+            while base in by_name and base not in seen:   # paths built in the mod's own base classes
+                seen.add(base)
+                b = by_name[base]
+                btext = texts.setdefault(b["file"], (src / b["file"]).read_text(encoding="utf-8-sig", errors="replace"))
+                strings += [x for x in _code_strings(btext, [b["body"]]) if "\x00" in x]
+                base = b["base"]
+            iid = f"{kind}:{c['name']}"
+            tv = _text_view(lid, loc.get(lid), edits) if lid else {}
+            items.append({"id": iid, "kind": kind, "class": c["name"], "base": terminal,
+                          "file": c["file"], "numbers": nums, "info": info, "loc_id": lid or "", "text": tv,
+                          **_match_images(_name_keys(c["name"], lid, tv), strings, index, links, iid)})
     # text that no class claimed (pck-only mods, unusual class names)
     for lid, e in sorted(loc.items()):
         if lid in used:
@@ -267,15 +409,21 @@ def scan(d: Path, st: dict) -> dict:
         kind = _kind_from_file(e["file"])
         if kind == "other" and e["file"] not in ("ancients", "monsters", "encounters", "characters", "orbs", "enchantments"):
             continue   # ui strings, settings, ...: not an item
+        tv = _text_view(lid, e, edits)
         items.append({"id": f"text:{lid}", "kind": kind, "class": "", "base": "", "file": "", "numbers": [], "info": {},
-                      "loc_id": lid, "loc_file": e["file"], "text": _text_view(lid, e, edits),
-                      "images": _images_for(_image_tokens(lid.split("-", 1)[-1], lid), images)})
+                      "loc_id": lid, "loc_file": e["file"], "text": tv,
+                      **_match_images(_name_keys(lid.split("-", 1)[-1], lid, tv), [], index, links, f"text:{lid}")})
     order = list(KIND_TXT)
     items.sort(key=lambda x: (order.index(x["kind"]), _title(x).lower()))
     counts = {k: sum(1 for x in items if x["kind"] == k) for k in KIND_TXT}
+    for x in items:
+        x["image_note"] = _image_note(x, len(images))
+    real = [x for x in items if x["kind"] != "other"]
+    image_stats = {"items": len(real), "matched": sum(1 for x in real if x["images"]), "pictures": len(images),
+                   **{k: sum(1 for x in real if x["image_src"] == k) for k in IMAGE_SRC_TXT}}
     langs = sorted({lang for e in loc.values() for lang in e["langs"]})
     return {"items": items, "counts": counts, "languages": langs, "notes": notes,
-            "text_edits": sum(len(v) for v in edits.values()), "has_pck": bool(pck)}
+            "text_edits": sum(len(v) for v in edits.values()), "has_pck": bool(pck), "image_stats": image_stats}
 
 
 def _text_view(lid: str, e: Optional[dict], edits: dict) -> dict:
@@ -364,6 +512,26 @@ def save(d: Path, item_id: str, numbers: dict[str, str], text: dict[str, dict[st
                     edits.pop(r["path"], None)
         workspace.save_state(d, st)
     return {"changed": changed, "item": find(d, workspace.load_state(d), item_id)}
+
+
+def link_images(d: Path, item_id: str, images: Optional[list[str]]) -> dict:
+    """Pick the item's pictures by hand (None: back to automatic matching)."""
+    from . import art
+    st = workspace.load_state(d)
+    find(d, st, item_id)
+    links = st.setdefault("image_links", {})
+    if images is None:
+        links.pop(item_id, None)
+    else:
+        have = {x["id"] for x in art.ws_images(d, st)["images"]}
+        bad = [i for i in images if i not in have]
+        if bad:
+            raise ContentError("pck 裡沒有這張圖：" + "、".join(bad))
+        links[item_id] = list(dict.fromkeys(images))
+    if not links:
+        st.pop("image_links", None)
+    workspace.save_state(d, st)
+    return {"item": find(d, workspace.load_state(d), item_id)}
 
 
 def reset_text(d: Path, item_id: str) -> dict:

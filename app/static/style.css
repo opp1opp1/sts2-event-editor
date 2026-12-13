@@ -176,3 +176,10 @@ aside details > summary { cursor: pointer; color: var(--muted); font-size: 13px;
 aside li .ttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 aside li.small { font-size: 12px; }
 #wsEditor h2 .tag { font-size: 12px; font-weight: normal; margin-left: 6px; }
+
+.pickgrid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); margin: 6px 0; }
+.pickcard { text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 4px; color: inherit; }
+.pickcard:hover { border-color: var(--accent); }
+.pickcard img, .pickcard .noprev { height: 90px; cursor: pointer; }
+.pickcard .small strong, .pickcard .small span { display: block; word-break: break-all; }
+.tag.dim { opacity: .6; }

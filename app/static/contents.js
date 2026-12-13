@@ -63,6 +63,7 @@ function drawGroups() {
         h("span", { class: "ttl", title: it.class || it.loc_id }, ctTitle(it)),
         ctEdited(it) ? h("span", { class: "tag" }, "改過") : null,
         !it.file ? h("span", { class: "tag", title: "pck 裡有文字，程式裡對不上，只能改文字" }, "只有文字") : null,
+        it.kind !== "other" && !it.images.length && C.image_stats && C.image_stats.pictures ? h("span", { class: "tag dim", title: "沒有配對到圖片，點進去可以手動挑" }, "沒圖") : null,
       ], () => selectWs({ type: "item", id: it.id }))))));
   }
   if (!shown) g.append(h("p", { class: "muted small" }, "沒有符合的項目。"));
@@ -75,6 +76,12 @@ function contentsSummary(C) {
   if (counts.length) box.append(h("p", { class: "muted" }, "辨識到：" + counts.join("、") + "。"));
   box.append(h("p", { class: "muted" }, "數字改的是程式碼，改完要按「編譯並安裝到遊戲」；文字和圖片寫進 pck，只改這些可以按「只裝新圖和文字（不編譯）」。"
     + (C.counts.other ? "「其他」是認得出類別、但編輯器沒有表單的東西（例如新地圖、營火選項、先古之民），請用 AI 改。" : "")));
+  const I = C.image_stats;
+  if (I && I.items && I.pictures) {
+    const how = [["code", "程式碼裡的路徑"], ["name", "名字"], ["manual", "手動"]].filter(([k]) => I[k]).map(([k, t]) => `${t} ${I[k]}`);
+    box.append(h("p", { class: "muted" }, `圖片：${I.items} 項裡有 ${I.matched} 項配對到圖（${Math.round(100 * I.matched / I.items)}%${how.length ? "，" + how.join("、") : ""}）。`
+      + (I.matched < I.items ? "沒配到的在左邊標「沒圖」，點進去可以從 pck 的圖片裡挑。" : "")));
+  }
   for (const n of C.notes || []) box.append(h("p", { class: "muted" }, n));
   return box;
 }
@@ -133,17 +140,7 @@ function ctForm(it) {
     box.append(h("p", { class: "muted" }, ctNoText(it)));
   }
   // pictures
-  if (it.images.length) {
-    const fit = h("select", {}, Object.entries(FIT_TXT).map(([k, v]) => h("option", { value: k }, v)));
-    fit.value = R.fit || "cover";
-    fit.onchange = () => { R.fit = fit.value; };
-    const grid = h("div", { class: "imggrid" });
-    for (const id of it.images) {
-      const im = (R.ctImages || {})[id];
-      if (im) grid.append(imgCard(im, fit, status, () => openWorkspace(R.ws.id)));
-    }
-    box.append(h("h4", {}, "圖片"), h("div", { class: "row" }, "尺寸不同時：", fit), grid);
-  }
+  if (it.kind !== "other" && Object.keys(R.ctImages || {}).length) box.append(ctPictures(it, status));
   const save = h("button", { class: "primary", onclick: async () => {
     const numbers = {}, text = {};
     for (const [k, [inp, n]] of Object.entries(numInputs)) if (inp.value.trim() !== n.value) numbers[k] = inp.value.trim();
@@ -168,6 +165,74 @@ function ctForm(it) {
     it.file ? h("button", { onclick: () => openFile(it.file) }, "看程式碼") : null,
     status));
   return box;
+}
+
+const CT_IMG_SRC = { code: "從程式碼裡寫的路徑找到", name: "依名字配對", manual: "你手動選的" };
+
+// The item's pictures: replace them in place, or pick which pck picture is this item's.
+function ctPictures(it, status) {
+  const box = h("div");
+  const pick = h("div");
+  const linkTo = async (images) => {
+    status.textContent = "配對中…";
+    try {
+      const r = await rq(`/workspaces/${R.ws.id}/contents/images`, { method: "POST", json: { item: it.id, images } });
+      const i = R.contents.items.findIndex((x) => x.id === it.id);
+      if (i >= 0) R.contents.items[i] = r.item;
+      R.ctSaved = images ? `「${ctTitle(it)}」的圖改成你選的。換圖或改文字後按安裝才會進遊戲。` : `「${ctTitle(it)}」改回自動配對。`;
+      drawGroups();
+      renderSel();
+    } catch (e) { status.textContent = detail(e); }
+  };
+  const chooser = () => {
+    pick.innerHTML = "";
+    const q = h("input", { class: "wssearch", placeholder: "搜尋圖片名稱或資料夾" });
+    const grid = h("div", { class: "imggrid pickgrid" });
+    const all = Object.values(R.ctImages || {});
+    const draw = () => {
+      grid.innerHTML = "";
+      const t = q.value.trim().toLowerCase();
+      const list = all.filter((im) => !t || `${im.folder}/${im.label}`.toLowerCase().includes(t));
+      for (const im of list.slice(0, 200)) grid.append(ctPickCard(im, () => linkTo([im.id])));
+      if (list.length > 200) grid.append(h("p", { class: "muted small" }, `還有 ${list.length - 200} 張，請用搜尋縮小範圍。`));
+      if (!list.length) grid.append(h("p", { class: "muted small" }, "沒有符合的圖片。"));
+    };
+    q.oninput = draw;
+    draw();
+    pick.append(h("p", { class: "muted small" }, "點一張圖就配對給這一項（只改編輯器裡的配對，不會動到模組）。"), q, grid,
+      h("button", { class: "small", onclick: () => { pick.innerHTML = ""; } }, "收起"));
+    q.focus();
+  };
+  const actions = h("div", { class: "row" },
+    h("button", { class: "small", onclick: chooser }, it.images.length ? "配對別張圖" : "從全部圖片挑一張"),
+    it.image_src === "manual" ? h("button", { class: "small", onclick: () => linkTo(null) }, "改回自動配對") : null);
+  if (it.images.length) {
+    const fit = h("select", {}, Object.entries(FIT_TXT).map(([k, v]) => h("option", { value: k }, v)));
+    fit.value = R.fit || "cover";
+    fit.onchange = () => { R.fit = fit.value; };
+    const grid = h("div", { class: "imggrid" });
+    for (const id of it.images) {
+      const im = (R.ctImages || {})[id];
+      if (im) grid.append(imgCard(im, fit, status, () => openWorkspace(R.ws.id)));
+    }
+    box.append(h("h4", {}, "圖片 ", h("span", { class: "muted small" }, CT_IMG_SRC[it.image_src] || "")),
+      h("div", { class: "row" }, "換圖時尺寸不同：", fit), grid, actions, pick);
+  } else {
+    box.append(h("h4", {}, "圖片"), h("p", { class: "warnbox" }, it.image_note || "沒有配對到圖片。"));
+    const guess = (it.image_guess || []).map((id) => (R.ctImages || {})[id]).filter(Boolean);
+    if (guess.length) {
+      box.append(h("p", { class: "muted small" }, "名字接近的圖，點一下就配對："),
+        h("div", { class: "imggrid pickgrid" }, guess.map((im) => ctPickCard(im, () => linkTo([im.id])))));
+    }
+    box.append(actions, pick);
+  }
+  return box;
+}
+
+function ctPickCard(im, onpick) {
+  const pic = im.previewable || im.replaced ? lazyImg(previewUrl(im.id, "current", 160, im.v), { alt: "" }) : h("div", { class: "noprev" }, "無法預覽");
+  return h("button", { class: "imgcard pickcard", title: im.id, onclick: onpick }, pic,
+    h("span", { class: "small" }, h("strong", {}, im.label), h("span", { class: "muted" }, im.folder)));
 }
 
 function ctNoText(it) {

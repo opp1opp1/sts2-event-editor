@@ -473,6 +473,21 @@ def reset_contents_text(wid: str, body: ContentItem) -> dict:
         raise HTTPException(400, str(e)) from None
 
 
+class ContentImages(BaseModel):
+    item: str
+    images: Optional[list[str]] = Field(None, description="picture ids from /images; null goes back to automatic matching")
+
+
+@router.post("/workspaces/{wid}/contents/images")
+def link_contents_images(wid: str, body: ContentImages) -> dict:
+    """Pick an item's pictures by hand when the automatic match is wrong or missing."""
+    d = _ws(wid)
+    try:
+        return contents.link_images(d, body.item, body.images)
+    except contents.ContentError as e:
+        raise HTTPException(400, str(e)) from None
+
+
 # ----------------------------------------------------------------- pictures
 
 @router.get("/workspaces/{wid}/images")
