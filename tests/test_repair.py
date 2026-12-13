@@ -139,6 +139,24 @@ def test_edit_matching():
     print("ok test_edit_matching")
 
 
+def test_clean_decompiled():
+    from app.repair.workspace import clean_source
+    fixes = {
+        "var (coord, nMapPoint2) = (KeyValuePair<MapCoord, NMapPoint>)(ref item);": "var (coord, nMapPoint2) = item;",
+        "int k = ((KeyValuePair<int, string>)(ref pair)).Key;": "int k = (pair).Key;",
+        "var v = ((global::Godot.Vector2)(ref this.pos)).Normalized();": "var v = (this.pos).Normalized();",
+        "x = (ref arr[i]).Value;": "x = (arr[i]).Value;",
+    }
+    for a, b in fixes.items():
+        assert clean_source(a + "\n")[0] == b + "\n", (a, clean_source(a))
+    for keep in ("Foo(ref item);", "Bar(a, ref item);", "var d = GetFn(x)(ref y);", "ref int r = ref arr[0];",
+                 "[assembly: AssemblyVersion(\"1.0\")]", "[HarmonyPatch(typeof(Player), \"Hit\")]",
+                 "if ((int)(object)x == 1) {}"):
+        assert clean_source(keep + "\n")[0] == keep + "\n", keep
+    assert clean_source("[module: RefSafetyRules(11)]\n    [Nullable(0)]\nclass A {}\n")[0] == "class A {}\n"
+    print("ok test_clean_decompiled")
+
+
 def test_managed_check():
     assert not metadata.is_managed(Path(sys.executable))
     print("ok test_managed_check")
@@ -195,8 +213,19 @@ def test_end_to_end():
     assert kinds == ["harmony_param", "reflection_member"], w["issues"]
     assert any("_triggeredCompletions" in i["message"] for i in w["issues"])
 
+    # an ILSpy artifact like the one in a real mod (xueli): fixed automatically at build time
+    e_src = ok(c.get("/api/repair/workspaces/CoolMod/file", params={"path": "CoolMod/Entry.cs"}))["text"]
+    pos = e_src.index("\tpublic static int Boom()")
+    artifact = ("\tpublic static int Pairs(System.Collections.Generic.Dictionary<string, int> d)\n\t{\n\t\tint s = 0;\n"
+                "\t\tforeach (System.Collections.Generic.KeyValuePair<string, int> item in d)\n\t\t{\n"
+                "\t\t\tvar (k, v) = (System.Collections.Generic.KeyValuePair<string, int>)(ref item);\n"
+                "\t\t\ts += v + k.Length;\n\t\t}\n\t\treturn s;\n\t}\n")
+    ok(c.put("/api/repair/workspaces/CoolMod/file", json={"path": "CoolMod/Entry.cs", "text": e_src[:pos] + artifact + e_src[pos:]}))
+
     # compile against v2: the changed signature shows up
     b = ok(c.post("/api/repair/workspaces/CoolMod/build", json={"wait": True}))
+    assert any("自動修正反編譯瑕疵" in ln and "Entry.cs" in ln for ln in b["lines"]), b["lines"][:20]
+    assert not any(e["code"] == "CS1525" for e in b["errors"]), b["errors"]
     assert b["status"] == "failed", b["lines"][-20:]
     codes = {(e["file"], e["code"]) for e in b["errors"]}
     assert ("CoolMod/Entry.cs", "CS7036") in codes, b["errors"]
@@ -285,6 +314,7 @@ def test_end_to_end():
 if __name__ == "__main__":
     test_log_parse()
     test_edit_matching()
+    test_clean_decompiled()
     test_managed_check()
     test_end_to_end()
     print("ALL OK")

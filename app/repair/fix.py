@@ -29,7 +29,10 @@ Rules:
   match the target's parameter names; ___field parameters must name existing fields.
 - If a field the mod read via reflection or ___field was replaced by something different, adapt the logic if the
   intent is clear; otherwise put it in "unresolved" instead of guessing.
-- Decompiler artifacts that do not compile (e.g. compiler-generated names) may be rewritten into equivalent C#.
+- Some compile errors are decompiler artifacts, not game changes. Rewrite them into equivalent valid C#, e.g.
+  `(KeyValuePair<A, B>)(ref item)` -> `item`, `((T)(ref x)).Member` -> `x.Member`, compiler-generated names like
+  `<>c__DisplayClass` or `<Foo>k__BackingField` -> a normal local/lambda/auto-property, `__arglist`/pointer
+  leftovers -> the obvious safe form. Say in "reason" that it was a decompiler artifact.
 - Never change the mod id, assembly name, namespaces of the mod's own public types, or localization keys.
 - Each edit: "file" (path exactly as given), "find" (text copied EXACTLY from the file, long enough to occur once),
   "replace" (new text), "reason" (one sentence in Traditional Chinese).

@@ -447,20 +447,50 @@ def copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns(MARKER))
 
 
-# Attributes that only the compiler may emit; ILSpy sometimes writes them back out.
-_RESERVED = re.compile(r"^\s*\[(?:module|assembly):\s*(?:System\.Runtime\.CompilerServices\.)?"
-                       r"(RefSafetyRules|Embedded|NullablePublicOnly)(?:Attribute)?(?:\([^)]*\))?\]\s*$", re.M)
+# Decompiler artifacts that never compile. Each pattern only matches text that is
+# not valid C#, so running them again (also on hand-edited files) is safe.
+_RESERVED_ATTRS = ("RefSafetyRules|Embedded|NullablePublicOnly|Nullable|NullableContext|IsReadOnly|IsByRefLike|"
+                   "IsUnmanaged|ScopedRef|CompilerFeatureRequired|RequiredMember|ParamCollection|"
+                   "IsExternalInit|ExtensionMarker")
+# a whole line holding only such an attribute, e.g. "[module: RefSafetyRules(11)]" or "[Nullable(0)]"
+_RESERVED = re.compile(r"^[ \t]*\[(?:(?:module|assembly|return|param):\s*)?(?:global::)?(?:System\.Runtime\.CompilerServices\.)?"
+                       r"(?:" + _RESERVED_ATTRS + r")(?:Attribute)?(?:\([^()\]\n]*\))?\][ \t]*\r?\n", re.M)
+_TYPE = r"(?:global::)?[A-Za-z_][\w.]*(?:<[^()\n;{}]*?>)?(?:\[\])*\??"
+_REFX = r"(?:this|[A-Za-z_@][\w@]*)(?:\.[A-Za-z_@][\w@]*|\[[^\[\]\n]*\])*"
+# "(KeyValuePair<A, B>)(ref item)" -> "item": ILSpy's way of taking a ref local's value.
+# Not preceded by a name, ">" or "]" so method calls "Foo(x)(ref y)" are left alone.
+_REF_CAST = re.compile(r"(?<![\w>\]\)])\(\s*" + _TYPE + r"\s*\)\s*\(\s*ref\s+(" + _REFX + r")\s*\)")
+# "(ref item).Key" -> "(item).Key"; "Foo(ref item)" (a real ref argument) is untouched.
+_REF_PAREN = re.compile(r"(?<![\w>\]\)\s])(\s*)\(\s*ref\s+(" + _REFX + r")\s*\)(?=\s*[.\[;,)])")
+
+
+def clean_source(text: str) -> tuple[str, list[str]]:
+    """Fix decompiler artifacts in one file. Returns (new text, what was fixed)."""
+    what = []
+    new, n = _RESERVED.subn("", text)
+    if n:
+        what.append(f"{n} 個編譯器保留屬性")
+    new, n = _REF_CAST.subn(r"\1", new)
+    if n:
+        what.append(f"{n} 個 (型別)(ref x) 寫法")
+    new, n = _REF_PAREN.subn(r"\1(\2)", new)
+    if n:
+        what.append(f"{n} 個 (ref x) 寫法")
+    return new, what
 
 
 def clean_decompiled(root: Path) -> list[str]:
-    """Drop decompiler artifacts that never compile. Returns the files touched."""
+    """Run clean_source on every .cs file. Returns "file: what" lines for the files touched."""
     touched = []
-    for f in root.rglob("*.cs"):
+    for f in sorted(root.rglob("*.cs")):
+        rel = f.relative_to(root).as_posix()
+        if rel.startswith(("obj/", "bin/")):
+            continue
         text = f.read_text(encoding="utf-8", errors="replace")
-        new = _RESERVED.sub("", text)
+        new, what = clean_source(text)
         if new != text:
             f.write_text(new, encoding="utf-8")
-            touched.append(f.relative_to(root).as_posix())
+            touched.append(f"{rel}（{'、'.join(what)}）")
     return touched
 
 
@@ -498,9 +528,8 @@ def run_import(job: brunner.BuildJob, d: Path, mod: dict, env: dict, mods: list[
         ilspy_text = ilspy_csproj.read_text(encoding="utf-8", errors="replace") if ilspy_csproj else ""
         if ilspy_csproj:
             ilspy_csproj.rename(tmp / "ilspy-original.csproj.txt")
-        fixed = clean_decompiled(tmp)
-        if fixed:
-            job.log("已移除反編譯器留下、編譯器不接受的屬性：" + ", ".join(fixed))
+        for line in clean_decompiled(tmp):
+            job.log("自動修正反編譯瑕疵：" + line)
         for sub in ("src", "pristine"):
             if (d / sub).exists():
                 shutil.rmtree(d / sub)
@@ -573,6 +602,8 @@ def run_build(job: brunner.BuildJob, d: Path, env: dict, mods: list[dict], dotne
         if out.exists():
             shutil.rmtree(out)
         s = src_dir(d)
+        for line in clean_decompiled(s):   # also fixes workspaces imported by an older version
+            job.log("自動修正反編譯瑕疵：" + line)
         t0 = time.time()
         parser = brunner.MsbuildParser(job, s)
         code = brunner.run_cmd(job, [dotnet, "build", f"{asm}.csproj", "-c", "Release", "-nologo",
