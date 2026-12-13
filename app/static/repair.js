@@ -4,7 +4,7 @@
 // a local fixed copy (the Workshop files are never touched), restore.
 // Uses helpers from app.js (h, $, api, S) and STEP_ICON from build.js.
 
-const R = { status: null, mods: [], log: null, logText: "", logPath: "", ws: null, file: null, diag: null, prop: null, timer: null };
+const R = { symptom: "", useAI: false, status: null, mods: [], log: null, logText: "", logPath: "", ws: null, file: null, diag: null, prop: null, timer: null };
 const KIND_TXT = { harmony: "Harmony 修補失敗", exception: "例外", godot: "Godot 錯誤", error: "錯誤" };
 const SRC_TXT = { workshop: "創意工坊", local: "mods 資料夾" };
 const ST_TXT = { imported: "已反編譯", broken: "編譯失敗", built: "編譯成功", installed: "修正版已安裝" };
@@ -78,40 +78,104 @@ async function showLog(main) {
   if (R.logPath) pick.value = R.logPath;
   const paste = h("textarea", { rows: 4, placeholder: "或把 godot.log 的內容貼在這裡", value: R.logText });
   const out = h("div");
-  const read = async () => {
-    out.innerHTML = '<span class="spin"></span> 讀取 log…';
-    R.logText = paste.value.trim(); R.logPath = R.logText ? "" : pick.value;
-    try { R.log = await rq("/logs", { method: "POST", json: { path: R.logPath, text: R.logText } }); }
+  const sym = h("input", { class: "rsym", value: R.symptom, placeholder: "遊戲裡看到什麼問題？例如：打擊打不出去、選角色後卡住、沒有聲音" });
+  const read = async (ai) => {
+    R.logText = paste.value.trim(); R.logPath = R.logText ? "" : pick.value; R.symptom = sym.value.trim();
+    out.innerHTML = ai ? '<span class="spin"></span> 讀取 log，並請 AI 判斷最可能是哪個模組…' : '<span class="spin"></span> 讀取 log…';
+    const json = { path: R.logPath, text: R.logText, symptom: R.symptom };
+    try { R.log = ai ? await rq("/triage", { method: "POST", json: { ...json, use_ai: true } }) : await rq("/logs", { method: "POST", json }); }
     catch (e) { out.textContent = detail(e); return; }
     drawLog(out);
   };
   main.append(h("section", { class: "panel" }, h("h2", {}, "1. 看遊戲 log：哪個模組出錯"),
-    files.length ? h("div", { class: "row" }, "log 檔：", pick, h("button", { onclick: read }, "讀取")) :
+    files.length ? h("div", { class: "row" }, "log 檔：", pick, h("button", { onclick: () => read(false) }, "讀取")) :
       h("p", { class: "muted" }, "沒找到 log 檔。找過：" + (R.status.log_dirs || []).slice(0, 3).join("、")),
     h("p", { class: "muted" }, "先開一次遊戲，讓壞掉的模組出錯，再關掉遊戲來讀。"),
-    paste, h("div", { class: "row" }, h("button", { onclick: read }, "分析貼上的內容")), out));
+    paste, h("div", { class: "row" }, h("button", { onclick: () => read(false) }, "分析貼上的內容")),
+    h("div", { class: "row" }, h("strong", {}, "症狀："), sym,
+      h("button", { onclick: () => read(false) }, "依症狀排序"),
+      h("button", { class: "primary", onclick: () => read(true) }, "請 AI 判斷是哪個模組")),
+    h("p", { class: "muted" }, "描述你在遊戲裡看到的問題，會把跟它有關的錯誤排到最前面。「請 AI 判斷」會把錯誤摘要送給 AI 設定裡的修復用模型。"),
+    out));
   main.append(drawMods());
-  if (files.length || R.logText) read();
+  if (files.length || R.logText) read(false);
 }
+
+const LV_CLS = { 3: "bad", 2: "warn", 1: "", 0: "" };
 
 function drawLog(out) {
   out.innerHTML = "";
   const L = R.log;
   if (L.message) { out.append(h("p", { class: "muted" }, L.message)); return; }
   out.append(h("p", { class: "muted" }, `${L.source === "pasted" ? "貼上的內容" : L.source}：${L.total} 個錯誤區塊`));
+  if (L.ai_error) out.append(h("p", { class: "warnbox" }, "AI 判斷失敗：" + L.ai_error + "。下面是照規則排的順序。"));
+  const ai = L.ai && L.ai.ranking && L.ai.ranking.length ? L.ai : null;
+  const aiBy = {};
+  if (ai) {
+    ai.ranking.forEach((x, i) => { aiBy[x.id] = { ...x, rank: i }; });
+    const name = (id) => (L.by_mod.find((m) => m.id === id) || { name: id }).name;
+    out.append(h("div", { class: "rai" }, h("strong", {}, `AI 判斷（${ai.model}）`),
+      ai.advice ? h("p", {}, ai.advice) : "",
+      h("ol", {}, ai.ranking.slice(0, 5).map((x) => h("li", {}, h("strong", {}, name(x.id)), ` ${x.likelihood}%：${x.reason}`)))));
+  }
   if (!L.by_mod.length) out.append(h("p", {}, L.total ? "有錯誤，但看不出是哪個已安裝的模組造成的。可以展開下面的錯誤看看。" : "✓ log 裡沒有錯誤。"));
-  else out.append(h("table", { class: "rtable" }, h("tr", {}, h("th", {}, "模組"), h("th", {}, "錯誤"), h("th", {}, "第一個錯誤"), h("th", {})),
-    L.by_mod.map((m) => h("tr", {}, h("td", {}, h("strong", {}, m.name), m.name !== m.id ? h("div", { class: "muted" }, m.id) : null),
-      h("td", {}, String(m.errors), h("div", { class: "muted" }, m.kinds.map((k) => KIND_TXT[k] || k).join("、"))),
-      h("td", { class: "msg" }, m.first),
-      h("td", {}, R.mods.some((x) => x.id === m.id) ? h("button", { class: "small primary", onclick: () => importMod(m.id) }, "開始修復") : null)))));
+  else {
+    const rows = ai ? [...L.by_mod].sort((a, b) => (aiBy[a.id] ? aiBy[a.id].rank : 99) - (aiBy[b.id] ? aiBy[b.id].rank : 99)) : L.by_mod;
+    const hasSym = !!(L.symptom || "").trim();
+    out.append(h("p", { class: "muted" }, hasSym ? `依「${L.symptom}」排序：最上面的最可能。找兇手的方法：先暫時停用最上面那個，重開遊戲試試；好了就是它。`
+      : "依影響程度排序。輸入症狀可以排得更準。"));
+    out.append(h("table", { class: "rtable" }, h("tr", {}, h("th", {}, "模組"), h("th", {}, "影響"), h("th", {}, "錯誤"), h("th", {}, "為什麼"), h("th", {})),
+      rows.map((m) => h("tr", {},
+        h("td", {}, h("strong", {}, m.name), m.name !== m.id ? h("div", { class: "muted" }, m.id) : "",
+          aiBy[m.id] ? h("div", {}, h("span", { class: "tag warn" }, `AI：${aiBy[m.id].likelihood}%`)) : ""),
+        h("td", {}, h("span", { class: "tag " + (LV_CLS[m.level] || "") }, m.severity || "")),
+        h("td", {}, String(m.errors), h("div", { class: "muted" }, (m.kinds || []).map((k) => KIND_TXT[k] || k).join("、"))),
+        h("td", { class: "msg" },
+          (m.matches || []).length ? h("div", {}, h("span", { class: "tag ok" }, "符合症狀：" + m.matches[0].labels.join("、")), " ", m.matches[0].message) : "",
+          h("div", {}, m.reason || ""),
+          (m.involved || []).length ? h("div", { class: "muted" }, `它修補了出錯堆疊上的 ${m.involved.map((x) => x.target).join("、")}`) : "",
+          m.via_patch ? h("div", { class: "muted" }, "錯誤不在它自己的程式碼裡，是從它的 Harmony 修補追到的") : "",
+          !(m.matches || []).length ? h("div", { class: "muted" }, m.worst || m.first) : ""),
+        h("td", {}, R.mods.some((x) => x.id === m.id) ? h("button", { class: "small primary", onclick: () => importMod(m.id) }, "開始修復") : "",
+          R.mods.some((x) => x.id === m.id) ? h("button", { class: "small", onclick: () => disableMod(m.id, out) }, "暫時停用") : "")))));
+  }
+  drawDisabled(out, L.disabled || []);
   if (L.blocks.length) out.append(h("details", {}, h("summary", {}, `全部錯誤（${L.blocks.length}）`), L.blocks.slice(0, 100).map(blockView)));
+}
+
+function drawDisabled(out, list) {
+  if (!list.length) return;
+  out.append(h("div", { class: "rdis" }, h("strong", {}, "暫時停用中的模組"),
+    h("ul", {}, list.map((d) => h("li", {}, h("strong", {}, d.name || d.id), h("span", { class: "muted" }, `（${d.at}）`), " ",
+      h("button", { class: "small", onclick: () => enableMod(d.id) }, "恢復"),
+      !d.parked_exists ? h("span", { class: "warnbox" }, "停用的資料夾不見了") : "")))));
+}
+
+async function disableMod(id, out) {
+  const m = R.mods.find((x) => x.id === id && x.source === "local") || R.mods.find((x) => x.id === id);
+  if (m && m.source !== "local") {
+    alert(`${m.name || id} 是創意工坊的模組，編輯器不會移動或改到它的檔案。\n\n要暫時關掉它：在遊戲裡「設定 → 模組設定」取消勾選後重開遊戲，或在 Steam 的遊戲屬性 → 工作坊取消勾選。`);
+    return;
+  }
+  if (!confirm(`暫時停用 ${id}？\n會把它的資料夾從 mods 移到旁邊的 mods_disabled_by_sts2edit，不會刪除，之後可以按「恢復」放回來。請先關掉遊戲。`)) return;
+  let r;
+  try { r = await rq(`/mods/${encodeURIComponent(id)}/disable`, { method: "POST", json: {} }); }
+  catch (e) { alert("停用失敗：" + detail(e)); return; }
+  alert(`已停用 ${id}，重開遊戲試試看問題還在不在。${r.note ? "\n" + r.note : ""}`);
+  await refreshHome();
+}
+
+async function enableMod(id) {
+  try { await rq(`/mods/${encodeURIComponent(id)}/enable`, { method: "POST", json: {} }); }
+  catch (e) { alert("恢復失敗：" + detail(e)); return; }
+  await refreshHome();
 }
 
 function blockView(b) {
   return h("div", { class: "rblock" },
     h("div", {}, h("span", { class: "tag" }, KIND_TXT[b.kind] || b.kind), b.count > 1 ? h("span", { class: "tag" }, `×${b.count}`) : null, " ",
       b.mods && b.mods.length ? h("strong", {}, b.mods.join("、") + "：") : null, b.message),
+    b.patched_by && b.patched_by.length ? h("div", { class: "muted" }, "堆疊上的遊戲方法被這些模組修補：" + b.patched_by.map((x) => `${x.mod}（${x.target}）`).join("、")) : null,
     b.missing && b.missing.length ? h("div", { class: "muted" }, "遊戲裡找不到：" + b.missing.map((m) => `${m.type || ""}${m.member ? "." + m.member : ""}`).join("、")) : null,
     b.location ? h("div", {}, h("a", { href: "#", onclick: (e) => { e.preventDefault(); openFile(b.location.file, b.location.line); } }, `→ ${b.location.file}${b.location.line ? ":" + b.location.line : ""}`)) : null,
     h("details", {}, h("summary", { class: "muted" }, "原文"), h("pre", { class: "code log" }, b.text)));

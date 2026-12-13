@@ -204,6 +204,7 @@ class Assembly:
         if not getattr(pe, "net", None) or not pe.net.mdtables:
             raise ValueError(f"{path} 不是 .NET 組件")
         self.md = pe.net.mdtables
+        self._pe = pe
         self.name = ""
         if self.md.Assembly and self.md.Assembly.rows:
             self.name = _s(self.md.Assembly.rows[0].Name)
@@ -237,6 +238,7 @@ class Assembly:
             for r in md.NestedClass.rows:
                 enclosing[r.NestedClass.row_index] = r.EnclosingClass.row_index
         self._nested_name: dict[int, str] = {}
+        self._method_owner: dict[int, tuple[int, str]] = {}
         rows = md.TypeDef.rows if md.TypeDef else []
 
         def full_name(i: int) -> tuple[str, str]:
@@ -280,6 +282,7 @@ class Assembly:
                 t.fields.append((_s(f.Name), ft, bool(getattr(f.Flags, "fdStatic", False)), _access_f(f.Flags)))
             for mr in (r.MethodList or []):
                 m = mr.row
+                self._method_owner[mr.row_index] = (i, name)
                 try:
                     has_this, gen, ret, ptypes = SigReader(_blob(m.Signature), self).method_sig()
                 except (IndexError, ValueError):
@@ -304,6 +307,153 @@ class Assembly:
                     pt = "?"
                 t.properties.append((_s(p.Name), pt))
             self.types.append(t)
+
+    # ------------------------------------------------- harmony patches
+    def user_strings(self) -> list[str]:
+        """String literals in the code (#US heap)."""
+        h = getattr(self._pe.net, "user_strings", None)
+        data = bytes(getattr(h, "__data__", b"") or b"")
+        out, i = [], 1
+        while i < len(data):
+            sr = SigReader(data[i:i + 5], self)
+            try:
+                n = sr.cuint()
+            except IndexError:
+                break
+            if n == 0:
+                i += 1
+                continue
+            raw = data[i + sr.i:i + sr.i + n - 1]
+            out.append(raw.decode("utf-16-le", errors="replace"))
+            i += sr.i + n
+        return out
+
+    def _attr_class(self, ctor) -> str:
+        """Name of the attribute class a CustomAttribute row's constructor belongs to."""
+        tbl = ctor.table.name if ctor.table else ""
+        if tbl == "MethodDef":
+            return self._method_owner.get(ctor.row_index, (0, ""))[1].split("/")[-1]
+        if tbl == "MemberRef":
+            cls = ctor.row.Class
+            tag = {"TypeDef": 0, "TypeRef": 1, "TypeSpec": 2}.get(cls.table.name if cls.table else "", -1)
+            return self.type_name_of(tag, cls.row_index) if tag >= 0 else ""
+        return ""
+
+    def _ctor_params(self, ctor) -> list[str]:
+        sig = ctor.row.Signature
+        try:
+            return SigReader(_blob(sig), self).method_sig()[3]
+        except (IndexError, ValueError, AttributeError):
+            return []
+
+    @staticmethod
+    def _attr_args(blob: bytes, params: list[str]) -> list:
+        """Fixed arguments of a custom attribute: strings and System.Type names as
+        str, enums as int, arrays as lists. Stops at the first type it can't read."""
+        if blob[:2] != b"\x01\x00":
+            return []
+        i, out = 2, []
+
+        def ser() -> Optional[str]:
+            nonlocal i
+            if blob[i] == 0xFF:
+                i += 1
+                return None
+            r = SigReader(blob[i:i + 5], None)
+            n = r.cuint()
+            v = blob[i + r.i:i + r.i + n].decode("utf-8", errors="replace")
+            i += r.i + n
+            return v
+
+        def one(t: str):
+            nonlocal i
+            if t in ("string", "Type"):
+                return ser()
+            if t == "bool":
+                i += 1
+                return bool(blob[i - 1])
+            # enums (MethodType, ArgumentType...) and int are 4 bytes
+            v = int.from_bytes(blob[i:i + 4], "little", signed=True)
+            i += 4
+            return v
+
+        try:
+            for t in params:
+                if t.endswith("[]"):
+                    n = int.from_bytes(blob[i:i + 4], "little", signed=True)
+                    i += 4
+                    out.append([] if n < 0 else [one(t[:-2]) for _ in range(n)])
+                elif t in ("string", "Type", "bool", "int") or t[:1].isupper():
+                    out.append(one(t))
+                else:
+                    break
+        except (IndexError, ValueError):
+            pass
+        return out
+
+    def harmony_patches(self) -> list[dict]:
+        """Game methods this mod patches with Harmony attributes:
+        [{type: "Ns.Type", simple, method, patch_class}]. Patches applied from code
+        (harmony.Patch(AccessTools.Method(typeof(X), "M"))) are not listed here; see
+        code_patch_names()."""
+        md = self.md
+        if not md.CustomAttribute:
+            return []
+        on_type: dict[int, list[list]] = {}
+        on_method: dict[int, list[list]] = {}
+        for r in md.CustomAttribute.rows:
+            try:
+                if self._attr_class(r.Type) != "HarmonyPatch":
+                    continue
+                args = self._attr_args(_blob(r.Value), self._ctor_params(r.Type))
+                ptbl = r.Parent.table.name if r.Parent.table else ""
+            except (AttributeError, IndexError):
+                continue
+            if ptbl == "TypeDef":
+                on_type.setdefault(r.Parent.row_index, []).append(args)
+            elif ptbl == "MethodDef":
+                on_method.setdefault(r.Parent.row_index, []).append(args)
+
+        def split(arg_lists: list[list]) -> tuple[str, str]:
+            t = m = ""
+            for args in arg_lists:
+                for a in args:
+                    if isinstance(a, str) and ("." in a or "," in a or "+" in a) and not t:
+                        t = a.split(",")[0].strip().replace("+", "/")
+                    elif isinstance(a, str) and not m and a:
+                        m = a
+            return t, m
+
+        names = {i: self._nested_name.get(i, "") for i in on_type}
+        out, seen = [], set()
+        classes = set(on_type) | {self._method_owner.get(mi, (0, ""))[0] for mi in on_method}
+        for ci in classes:
+            ct, cm = split(on_type.get(ci, []))
+            meths = [mi for mi, (owner, _) in self._method_owner.items() if owner == ci and mi in on_method]
+            targets = [(ct, cm)] if (ct and cm) or not meths else []
+            for mi in meths:
+                mt, mm = split(on_method[mi])
+                targets.append((mt or ct, mm or cm))
+            for t, m in targets:
+                if not t:
+                    continue
+                key = (t, m)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"type": t, "simple": t.split(".")[-1].split("/")[-1], "method": m,
+                            "patch_class": names.get(ci) or self._method_owner.get(next(iter(meths), 0), (0, ""))[1]})
+        return out
+
+    def code_patch_names(self) -> set[str]:
+        """String literals that look like member names (for patches applied from
+        code with AccessTools.Method(typeof(X), "Name"))."""
+        import re as _re
+        return {s for s in self.user_strings() if _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,60}", s)}
+
+    def type_refs(self) -> set[str]:
+        md = self.md
+        return {_s(r.TypeName).split("`")[0] for r in (md.TypeRef.rows if md.TypeRef else [])}
 
     # ----------------------------------------------------------- lookup
     def find_type(self, name: str) -> list[TypeInfo]:

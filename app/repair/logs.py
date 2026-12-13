@@ -145,7 +145,8 @@ def parse(text: str) -> list[dict]:
         text_b = "\n".join(body)
         g = GODOT_RE.match(line)
         em = EXC_RE.search(text_b)
-        kind = "harmony" if ("Harmony" in text_b or "Patching exception" in text_b or "patch method" in text_b) \
+        kind = "harmony" if ("Harmony" in text_b or "Patching exception" in text_b or "patch method" in text_b
+                             or re.search(r"failed to patch|could not patch|patch(?:ing)? failed", text_b, re.I)) \
             else "exception" if em else "godot" if g else "error"
         blocks.append({
             "line": start + 1, "kind": kind, "text": text_b,

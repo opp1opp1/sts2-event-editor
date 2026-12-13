@@ -13,7 +13,7 @@ from ..ai.client import AIError
 from ..build import detect as bdetect
 from ..build import runner as brunner
 from ..config import settings
-from . import analyze, fix, logs, metadata, workspace
+from . import analyze, disable, fix, logs, metadata, triage, workspace
 
 router = APIRouter(prefix="/api/repair", tags=["repair"])
 JOBS: dict[str, brunner.BuildJob] = {}
@@ -113,6 +113,7 @@ def mods() -> list[dict]:
 class LogRequest(BaseModel):
     path: str = Field("", description="a log file; empty = newest godot log")
     text: str = Field("", description="pasted log text instead of a file")
+    symptom: str = Field("", description="what the player sees in game, e.g. 打擊打不出去; ranks the mods by it")
 
 
 @router.post("/logs")
@@ -137,8 +138,64 @@ def read_logs(body: LogRequest = LogRequest()) -> dict:
         installed = []
     blocks = logs.parse(text)
     logs.attribute(blocks, installed)
+    try:
+        triage.trace(blocks, triage.patch_index(installed))
+    except Exception:  # noqa: BLE001 - tracing is a bonus, never break the log view
+        pass
+    by_mod = triage.rank(blocks, logs.summarize(blocks, installed), installed, body.symptom)
     return {"source": src, "files": logs.find_logs(logs.log_dirs())[:10], "blocks": blocks[:300],
-            "by_mod": logs.summarize(blocks, installed), "total": len(blocks)}
+            "by_mod": by_mod, "total": len(blocks), "symptom": body.symptom,
+            "disabled": disable.listing(settings.data_dir)}
+
+
+class TriageRequest(LogRequest):
+    use_ai: bool = Field(True, description="also ask the repair model to rank the mods")
+
+
+@router.post("/triage")
+async def triage_log(body: TriageRequest) -> dict:
+    """Which mod most likely causes the symptom: the /logs result ranked by the
+    symptom (rules), plus the AI's ranking and advice when use_ai is true."""
+    r = await asyncio.to_thread(read_logs, LogRequest(path=body.path, text=body.text, symptom=body.symptom))
+    r["ai"] = None
+    if body.use_ai and r["by_mod"]:
+        try:
+            r["ai"] = await triage.ai_rank(body.symptom, r["by_mod"], r["blocks"])
+        except AIError as e:
+            r["ai_error"] = str(e)
+    return r
+
+
+@router.get("/disabled")
+def list_disabled() -> list[dict]:
+    """Mods turned off with /mods/{id}/disable (moved out of the mods folder)."""
+    return disable.listing(settings.data_dir)
+
+
+@router.post("/mods/{mod_id}/disable")
+def disable_mod(mod_id: str) -> dict:
+    """Turn a mod in the mods folder off for now by moving its folder next to the
+    mods folder (nothing is deleted). Workshop mods: 409 with how to switch them
+    off in the game or Steam instead."""
+    env = bdetect.detect_all(settings.data_dir)
+    mods = workspace.scan_mods(env, settings.data_dir, with_namespaces=False) if env.get("mods_dir") else []
+    cands = [m for m in mods if m["id"] == mod_id]
+    if not cands:
+        raise HTTPException(404, f"找不到已安裝的模組 {mod_id}")
+    m = next((x for x in cands if x["source"] == "local"), cands[0])
+    try:
+        return disable.disable(m, env, settings.data_dir)
+    except disable.DisableError as e:
+        raise HTTPException(409, str(e)) from None
+
+
+@router.post("/mods/{mod_id}/enable")
+def enable_mod(mod_id: str) -> dict:
+    """Move a mod turned off here back into the mods folder."""
+    try:
+        return disable.enable(mod_id, settings.data_dir)
+    except disable.DisableError as e:
+        raise HTTPException(409, str(e)) from None
 
 
 # --------------------------------------------------------------- workspaces

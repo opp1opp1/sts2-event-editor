@@ -126,7 +126,12 @@ textarea.rcode { font-family: Consolas, "Cascadia Mono", monospace; font-size: 1
 .aispick > input { width: 100%; box-sizing: border-box; margin: 6px 0; }
 #aisList { max-height: 46vh; overflow: auto; }
 .aistable td { vertical-align: top; }
-.tag { display: inline-block; font-size: 11px; padding: 0 6px; margin-right: 3px; border-radius: 8px; border: 1px solid var(--line); color: var(--ok); }
-.tag.warn { color: #e0b85a; }
+.aitag { display: inline-block; font-size: 11px; padding: 0 6px; margin-right: 3px; border-radius: 8px; border: 1px solid var(--line); color: var(--ok); }
+.aitag.warn { color: #e0b85a; }
 .aiswarn { color: #e0b85a; display: block; }
 .aiswarn:empty { display: none; }
+.rsym { flex: 1; min-width: 16em; }
+.rai { border: 1px solid var(--accent); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.rai ol { margin: 4px 0 0 1.2em; padding: 0; }
+.rdis { border: 1px dashed var(--line); border-radius: 8px; padding: 6px 12px; margin: 8px 0; }
+.tag.bad { color: var(--danger); } .tag.ok { color: var(--ok); }

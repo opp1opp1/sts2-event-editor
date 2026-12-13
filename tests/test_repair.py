@@ -257,6 +257,22 @@ def test_end_to_end():
 
     lg = ok(c.post("/api/repair/logs", json={}))
     assert lg["by_mod"][0]["id"] == "CoolMod", lg["by_mod"]
+    assert lg["by_mod"][0]["level"] >= 1 and lg["by_mod"][0]["reason"], lg["by_mod"][0]
+    tr = ok(c.post("/api/repair/triage", json={"symptom": "遺物沒反應", "use_ai": True}))
+    assert tr["by_mod"][0]["id"] == "CoolMod" and tr["ai"] is None and "連不到" in tr["ai_error"], tr   # AI down: rules still answer
+    import app.ai.client as aic
+    real_chat = aic.chat_json
+
+    async def fake_triage(messages, schema, schema_name="", **kw):
+        assert schema_name == "mod_triage" and "遺物沒反應" in messages[1]["content"]
+        return {"ranking": [{"id": "CoolMod", "likelihood": 85, "reason": "錯誤在它的修補裡"},
+                            {"id": "NoSuchMod", "likelihood": 50, "reason": "編的"}], "advice": "先停用 Cool Mod"}
+    aic.chat_json = fake_triage
+    tr = ok(c.post("/api/repair/triage", json={"symptom": "遺物沒反應"}))
+    aic.chat_json = real_chat
+    assert [x["id"] for x in tr["ai"]["ranking"]] == ["CoolMod"] and tr["ai"]["advice"], tr["ai"]   # made-up ids dropped
+    r = c.post("/api/repair/mods/CoolMod/disable")
+    assert r.status_code == 409 and "模組設定" in r.json()["detail"], r.text   # Workshop copy: not moved
 
     # import = backup + decompile + project
     job = ok(c.post("/api/repair/workspaces", json={"mod_id": "CoolMod", "wait": True}))
@@ -360,6 +376,12 @@ def test_end_to_end():
     # importing again picks the Workshop original, not our copy
     job = ok(c.post("/api/repair/workspaces", json={"mod_id": "CoolMod", "wait": True}))
     assert job["status"] == "succeeded"
+
+    # turn the repaired local copy off and on again
+    ok(c.post("/api/repair/mods/CoolMod/disable"))
+    assert not dst.exists() and [d["id"] for d in ok(c.get("/api/repair/disabled"))] == ["CoolMod"]
+    ok(c.post("/api/repair/mods/CoolMod/enable"))
+    assert (dst / "CoolMod.dll").exists() and ok(c.get("/api/repair/disabled")) == []
 
     r = c.delete("/api/repair/workspaces/CoolMod")
     assert r.status_code == 409   # still installed

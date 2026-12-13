@@ -111,6 +111,11 @@ curl -s -X POST $B/projects/BoshEvents/build -H 'Content-Type: application/json'
 # 檢查更新、安裝新版（force=true 會先備份你改過的程式檔再覆蓋）
 curl -s        $B/update/check
 curl -s -X POST $B/update/apply -H 'Content-Type: application/json' -d '{"force":false}'
+# 修復別人的模組：依症狀找兇手（use_ai=false 只用規則），暫時停用／恢復本機模組
+curl -s -X POST $B/repair/triage -H 'Content-Type: application/json' -d '{"symptom":"打擊打不出去","use_ai":true}'
+curl -s -X POST $B/repair/mods/SomeMod/disable
+curl -s        $B/repair/disabled
+curl -s -X POST $B/repair/mods/SomeMod/enable
 ```
 
 `generate` 加 `"save": false` 可以只看結果不存檔。設定 `STS2_EDITOR_TOKEN` 後每個請求都要帶 `Authorization: Bearer <token>`。
@@ -150,6 +155,12 @@ curl -s -X POST $B/update/apply -H 'Content-Type: application/json' -d '{"force"
 遊戲改版後別人的模組壞掉，而你手上只有它的 `json`、`dll`、`pck` 時，用上面的「修復別人的模組」：
 
 1. **看 log**：先開一次遊戲，讓模組出錯，關掉遊戲後讀 `godot.log`（自動找 `%APPDATA%\SlayTheSpire2\logs` 等位置，也可以直接貼上內容）。會按模組列出錯誤：Harmony 修補失敗、找不到方法／欄位等。錯誤算在呼叫堆疊裡最內層的那個模組。
+   - **不知道該修哪個**：在「症狀」寫你在遊戲裡看到的問題（例如「打擊打不出去」「選角色後卡住」「沒有聲音」），按「依症狀排序」，跟症狀有關的錯誤會排到最前面，並標出符合的地方；按「請 AI 判斷是哪個模組」會再把錯誤摘要送給修復用模型，排出可能性和建議。
+   - **影響**欄：「影響玩法」（出牌、戰鬥、存讀檔的執行錯誤）、「可能影響」（畫面或跟戰鬥有關的修補沒套上）、「只影響外觀或附加功能」（聲音、皮膚、文字，或修補沒套上但遊戲照常）。沒有症狀時依這個排序。
+   - **從 Harmony 修補追兇手**：錯誤發生在遊戲本身的程式裡（堆疊上沒有任何模組）時，會讀每個模組 dll 裡的 `[HarmonyPatch]` 和程式裡用到的方法名稱，看誰修補了堆疊上的遊戲方法（`DMD<…>`、`_Patch1` 這類被修補過的方法最可信），把錯誤算給它，並寫明是追出來的。
+   - **暫時停用**：用來確認兇手——停用最上面那個，重開遊戲試，好了就是它。
+     - 本機模組（`mods` 資料夾裡的，包括修正版）：把資料夾移到旁邊的 `mods_disabled_by_sts2edit`，不刪除，按「恢復」放回去。要先關掉遊戲。停用修正版時，遊戲會改用創意工坊那份。
+     - 創意工坊模組：編輯器不動它的檔案，會告訴你在遊戲裡「設定 → 模組設定」取消勾選後重開遊戲，或在 Steam 的遊戲屬性 → 工作坊取消勾選。遊戲自己的停用設定存在哪裡、什麼格式還不確定，所以編輯器不去改它。
 2. **開始修復**：先把原檔備份到 `data/repair/<模組 id>/original/`，用 ilspycmd 把 dll 反編譯成 C#，再建一個對你目前的 `sts2.dll`、BaseLib 和它依賴的模組編譯的專案。
 3. **問題**：按「編譯檢查」列出編譯錯誤；另外對照遊戲的 dll，找出編譯器抓不到的地方（Harmony 修補的目標方法、參數名稱、`___欄位`，以及 `AccessTools`／`GetMethod` 用名字找的成員）；log 裡的錯誤會對到原始碼的行。
 4. **AI 修正**：把錯誤、相關程式碼和遊戲裡對應型別的實際寫法送給「AI 設定」裡的修復用模型，它只回傳「找這段、換成那段」的修改。每一個修改都會先檢查套不套得上，顯示差異，你勾選後才寫入。也可以直接在編輯區手改，「復原上一步」可以退回。
@@ -168,6 +179,8 @@ curl -s -X POST $B/update/apply -H 'Content-Type: application/json' -d '{"force"
 - 只重新編譯 dll。如果壞的是 `pck` 裡的場景或資源，這個流程修不到。
 - 混淆過的模組反編譯出來很難讀，AI 也比較難修。
 - 沒有做直接改 IL 的修補，全部是「反編譯 → 改 C# → 重新編譯」。
+- 症狀比對是關鍵字規則（打擊／防禦／出牌／抽牌／能量／遺物／藥水／地圖／事件／商店／存檔／卡住／當機／聲音／畫面等），沒寫到的說法要靠 AI 判斷。影響程度是從錯誤訊息猜的，不是實際跑遊戲量出來的。
+- Harmony 追蹤只看得到寫在屬性上的目標，和程式裡以字串寫死的方法名稱；執行時才組出來的目標找不到。
 
 ## 重新生成圖片
 
@@ -199,6 +212,7 @@ python3 tests/test_build.py  # 模擬 Steam、dotnet、Godot：偵測、一鍵�
 python3 tests/test_update.py # 檢查更新：zip 版、git 版、手改檔案保護、API
 python3 tests/test_repair.py # 修復別人的模組：假遊戲改版 → log → 反編譯 → AI 修正 → 編譯安裝 → 還原
 python3 tests/test_settings.py # AI 設定頁：寫 .env 保留註解、立即生效、金鑰不回傳、擋其他網站、模型清單
+python3 tests/test_triage.py  # 該修哪個模組：症狀排序、影響程度、從真的 dll 讀 Harmony 修補追兇手、停用與恢復
 ```
 
 都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。`test_repair.py` 會用真的 dotnet 和 ilspycmd 編譯一個假的 sts2.dll（v1、v2 兩版）和一個用 v1 編譯的模組；沒有這兩個工具時跳過完整流程那段。

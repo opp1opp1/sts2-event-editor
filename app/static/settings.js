@@ -136,7 +136,7 @@ async function loadModels(refresh) {
   if (AIS.pick === p) renderPicker();
 }
 
-function badge(on, text, cls) { return on ? h("span", { class: "tag " + (cls || "") }, text) : ""; }
+function badge(on, text, cls) { return on ? h("span", { class: "aitag " + (cls || "") }, text) : ""; }
 function price(m) {
   if (m.price_in === null || m.price_in === undefined) return "";
   if (m.price_in === 0 && m.price_out === 0) return "免費";
