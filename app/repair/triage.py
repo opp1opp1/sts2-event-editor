@@ -118,6 +118,9 @@ def trace(blocks: list[dict], index: dict[str, dict]) -> None:
     error's stack. A block no mod could be blamed on gets those mods."""
     for b in blocks:
         hits: dict[str, dict] = {}
+        if b.get("consequence_of"):     # a knock-on error: blamed on its root, not on patches
+            b["patched_by"] = []
+            continue
         frames = [frame_method(f["where"]) for f in b.get("frames", [])]
         targets = set()
         for f in frames:
@@ -146,6 +149,23 @@ def trace(blocks: list[dict], index: dict[str, dict]) -> None:
             b["via_patch"] = True
 
 
+def attribute_all(blocks: list[dict], mods: list[dict]) -> None:
+    """Who caused each error, most certain first:
+    1. a mod's namespace / assembly in the stack (logs.attribute);
+    2. a knock-on error ("invalid state Finished") gets the mods of the error
+       that started it (same game action);
+    3. only then mods whose Harmony patches touch a method on the stack."""
+    from . import logs
+    logs.attribute(blocks, mods)
+    logs.link_consequences(blocks)
+    try:
+        trace(blocks, patch_index(mods))
+    except Exception:  # noqa: BLE001 - tracing is a bonus, never break the log view
+        for b in blocks:
+            b.setdefault("patched_by", [])
+    logs.link_consequences(blocks)   # roots blamed by tracing pass it on too
+
+
 # -------------------------------------------------------------- severity
 
 def block_level(b: dict, mod: Optional[dict] = None) -> tuple[int, str]:
@@ -155,6 +175,11 @@ def block_level(b: dict, mod: Optional[dict] = None) -> tuple[int, str]:
     harmony = b.get("kind") == "harmony"
     game, save, ui = bool(GAMEPLAY.search(text)), bool(SAVE.search(text)), bool(UI.search(text))
     cosmetic = bool(COSMETIC.search(text)) or bool(COSMETIC.search(name))
+    full = b.get("text", "")
+    if b.get("kind") == "warning":
+        return 1, "警告：這個模組有一部分沒接上遊戲（找不到要用的方法），那個功能可能沒作用"
+    if harmony and re.search(r"PatchAll", full) and re.search(r"mod initializer|TargetInvocationException|Init\(\)", full):
+        return 2, "載入時一個修補失敗，整批修補（PatchAll）跟著中斷，這個模組後面的修補可能全都沒套上"
     if harmony:
         if game and not cosmetic:
             return 2, "修補沒套上，這個模組跟戰鬥或卡牌有關的功能可能沒作用"
@@ -191,6 +216,7 @@ def rank(blocks: list[dict], by_mod: list[dict], mods: list[dict], symptom: str 
         for mid in b.get("mods", []):
             if mid not in rows:
                 rows[mid] = {"id": mid, "name": info.get(mid, {}).get("name", mid), "errors": 0, "kinds": [], "first": b["message"]}
+    by_line = {b["line"]: b for b in blocks}
     for r in rows.values():
         mine = [b for b in blocks if r["id"] in b.get("mods", [])]
         involved = [b for b in blocks if r["id"] not in b.get("mods", []) and
@@ -200,25 +226,53 @@ def rank(blocks: list[dict], by_mod: list[dict], mods: list[dict], symptom: str 
             l, w = block_level(b, info.get(r["id"]))
             if b in involved:
                 l = min(l, 2)
+            if b.get("kind") == "warning":
+                l = min(l, 1)
             if l > lv or worst is None:
                 lv, why, worst = l, w, b
+        roots = [b for b in mine if b.get("root_of")]
+        if roots:
+            n = sum(len(b["root_of"]) * 1 for b in roots)
+            why = (f"它的程式在遊戲動作（{roots[0]['action'].split('#')[0]}）裡丟出例外，"
+                   f"後面 {n} 個「invalid state」錯誤都是這個造成的，遊戲的動作佇列因此卡住")
+            worst = roots[0]
+            lv = max(lv, 3)
         r["level"], r["severity"], r["reason"] = lv, LEVEL_TXT[lv], why
-        r["worst"] = (worst or {}).get("message", "")
+        r["worst"] = ((worst or {}).get("headline") if worst is not None and worst.get("root_of") else (worst or {}).get("message", "")) or ""
+        r["root_cause"] = bool(roots)
+        r["consequences"] = sum(len(b["root_of"]) for b in roots)
         r["involved"] = [{"target": x["target"], "message": b["message"][:200]}
                          for b in involved for x in b["patched_by"] if x["mod"] == r["id"]][:5]
         r["via_patch"] = any(b.get("via_patch") for b in mine)
+        r["via_root"] = any(b.get("consequence_of") for b in mine)
         matches, best = [], 0.0
         for b in mine + involved:
             txt = b.get("text", "")
             got = [label for pat, label in groups if pat.search(txt)]
+            # a root collects what its knock-on errors match ("卡住" lives in "invalid state")
+            for ln in b.get("root_of", []):
+                cb = by_line.get(ln)
+                if cb:
+                    got += [label for pat, label in groups if pat.search(cb.get("text", ""))]
             if got:
-                sc = len(set(got)) * (1.0 if b in mine else 0.6) + math.log1p(b.get("count", 1)) * 0.2
+                weight = 1.0 if b in mine else 0.6
+                if b.get("consequence_of"):
+                    weight *= 0.5          # the root error carries the match
+                if b.get("root_of"):
+                    weight *= 1.5
+                if b.get("kind") == "warning":
+                    weight *= 0.5
+                sc = len(set(got)) * weight + math.log1p(b.get("count", 1)) * 0.2
                 if sc > best:
                     best = sc
-                matches.append({"labels": sorted(set(got)), "message": b["message"][:240], "direct": b in mine})
-        matches.sort(key=lambda x: (-len(x["labels"]), not x["direct"]))
+                matches.append({"labels": sorted(set(got)), "message": (b.get("headline") or b["message"])[:240],
+                                "direct": b in mine, "root": bool(b.get("root_of")),
+                                "consequence": bool(b.get("consequence_of")), "_w": weight})
+        matches.sort(key=lambda x: (-len(x["labels"]) * x["_w"], not x["root"], not x["direct"]))
+        for m in matches:
+            m.pop("_w", None)
         r["matches"] = matches[:3]
-        r["score"] = round(best * 10 + lv * 3 + min(r["errors"], 10) * 0.3, 2)
+        r["score"] = round(best * 10 + lv * 3 + (6 if roots else 0) + min(r["errors"], 10) * 0.3, 2)
     return sorted(rows.values(), key=lambda r: (-r["score"], -r["level"], -r["errors"]))
 
 
@@ -242,8 +296,10 @@ Rank the mods by how likely each one causes THIS symptom (likelihood 0-100, they
 Think about what the error means in the game: e.g. "PlayCardAction card: CARD.STRIKE_IRONCLAD ... invalid state"
 means playing the Strike card broke; a Harmony "Patching exception" means that mod's patch was not applied
 (its feature is off) and rarely breaks unrelated gameplay by itself; audio/skin/voice errors rarely stop
-cards from being played. A mod whose patch is on the failing stack is a strong suspect even if the error
-text doesn't name it. Write each reason and the advice in Traditional Chinese, one or two plain sentences,
+cards from being played. "... is in invalid state Finished!" is a knock-on error: the action already
+crashed earlier ("completed with exception" for the same action number) and the mod named in THAT stack is
+the cause. A mod's own namespace in a stack is much stronger evidence than a Harmony patch on a game
+method in that stack. A mod whose patch is on the failing stack is a suspect only when no mod's own code is. Write each reason and the advice in Traditional Chinese, one or two plain sentences,
 naming the evidence (the error text or patched method). The advice says which mod to disable or fix first
 and how to confirm (disable it, restart, try again). Return JSON only."""
 
@@ -252,10 +308,21 @@ def ai_prompt(symptom: str, ranked: list[dict], blocks: list[dict]) -> str:
     parts = [f"Player's symptom: {symptom.strip() or '(none given)'}", ""]
     for r in ranked[:12]:
         parts.append(f"## Mod {r['id']} ({r['name']}) — errors: {r['errors']}, severity: {r['severity']}")
-        mine = [b for b in blocks if r["id"] in b.get("mods", [])][:4]
+        mine = sorted((b for b in blocks if r["id"] in b.get("mods", [])),
+                      key=lambda b: (not b.get("root_of"), bool(b.get("consequence_of")), b.get("kind") == "warning"))[:4]
         for b in mine:
-            fr = " <- ".join(f["where"] for f in b.get("frames", [])[:5])
-            parts.append(f"- [{b['kind']} x{b.get('count', 1)}] {b['message'][:300]}" + (f"\n  stack: {fr[:400]}" if fr else ""))
+            fr = " <- ".join(f["where"] for f in b.get("frames", [])[:6])
+            tag = ""
+            if b.get("root_of"):
+                tag = f" [ROOT CAUSE of {len(b['root_of'])} later 'invalid state' errors]"
+            elif b.get("consequence_of"):
+                tag = f" [knock-on error of the crash at log line {b['consequence_of']}]"
+            elif b.get("via_patch"):
+                tag = " [blamed only because this mod patches a method on the stack]"
+            head = b.get("headline") or ""
+            msg = b["message"][:300]
+            parts.append(f"- [{b['kind']} x{b.get('count', 1)}]{tag} {head[:200]}" + (f"\n  exception: {msg}" if msg and msg not in head else "")
+                         + (f"\n  stack: {fr[:500]}" if fr else ""))
             pb = [x for x in b.get("patched_by", []) if x["mod"] != r["id"]]
             if pb:
                 parts.append("  other mods patching methods on this stack: " + ", ".join(f"{x['mod']} ({x['target']})" for x in pb))

@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 os.environ["STS2_DATA_DIR"] = tempfile.mkdtemp(prefix="sts2tri_")
 os.environ["STS2_AI_BASE_URL"] = "mock"
 
-from app.repair import disable, logs, metadata, triage  # noqa: E402
+from app.repair import analyze, disable, fix, logs, metadata, triage  # noqa: E402
 
 PATCH_SRC = r'''
 using System; using System.Reflection;
@@ -61,6 +61,107 @@ MODS = [
     {"id": "voicemod", "name": "VoiceMod", "namespaces": ["VoiceModFramework"], "assembly": "VoiceMod", "source": "workshop", "active": True},
     {"id": "fool_syllable_replace", "name": "愚者音效和卡牌替换", "namespaces": ["FoolSyllable"], "assembly": "FoolSyllable", "source": "workshop", "active": True},
 ]
+
+
+# shaped like a real log (2026-12-13): the Strike action crashed inside another
+# mod's code; the queue then reports "invalid state Finished" for the same action
+# with only game frames, one of them a method SilentSkin patches.
+KNOCK_ON = """\
+[WARN] [ModCompatLayer] fool_syllable_replace: cannot repair missing method Int32 MelodyCmd.MelodiesThisTurn(Player)
+[ERROR] GameAction PlayCardAction card: CARD.STRIKE_IRONCLAD (45479863) index: 5 targetid: 1 completed with exception: System.AggregateException: One or more errors occurred. (Method not found: 'Int32 MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(MegaCrit.Sts2.Core.Entities.Players.Player)'.)
+ ---> System.MissingMethodException: Method not found: 'Int32 MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(MegaCrit.Sts2.Core.Entities.Players.Player)'.
+   at MonoMod.Core.Interop.CoreCLR.V60.InvokeCompileMethod(IntPtr functionPtr)
+   at FoolSyllableReplace.Watchers.MelodyTrioWatcher.OnCardPlayFinished(PlayCardAction action)
+   at FoolSyllableReplace.Patches.CardActionPatch.OnFinishedCheckTrio(GameAction action)
+   at MegaCrit.Sts2.Core.GameActions.GameAction.Execute()
+   --- End of inner exception stack trace ---
+   at MegaCrit.Sts2.Core.GameActions.ActionExecutor.ExecuteActions()
+
+[ERROR] System.InvalidOperationException: GameAction PlayCardAction card: CARD.STRIKE_IRONCLAD (45479863) index: 5 targetid: 1 at the front of player action queue 1 is in invalid state Finished!
+   at MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSet.GetReadyAction()
+   at MegaCrit.Sts2.Core.GameActions.ActionExecutor.ExecuteActions()
+
+[ERROR] System.InvalidOperationException: GameAction PlayCardAction card: CARD.STRIKE_IRONCLAD (45479863) index: 5 targetid: 1 at the front of player action queue 1 is in invalid state Finished!
+   at MegaCrit.Sts2.Core.GameActions.Multiplayer.ActionQueueSet.GetReadyAction()
+   at DMD<MegaCrit.Sts2.Core.GameActions.PlayCardAction::Execute>(PlayCardAction this, Int32 x)
+   at MegaCrit.Sts2.Core.Models.CardModel.EnqueueManualPlay(Creature target)
+[INFO] Loading assembly DLL D:\\mods\\xueli\\xueli.dll
+[WARN] [Xueli] Hypnosis could not bind Hook.ModifyHpLost for overkill suppression.
+[ERROR] Exception thrown when calling mod initializer of type Xueli.Scripts.Entry: System.Reflection.TargetInvocationException: Exception has been thrown by the target of an invocation.
+ ---> HarmonyLib.HarmonyException: Patching exception in method static System.Reflection.MethodBase Xueli.Scripts.Patches.HypnosisOverkillDamagePatch::TargetMethod()
+ ---> System.Exception: Method static System.Reflection.MethodBase Xueli.Scripts.Patches.HypnosisOverkillDamagePatch::TargetMethod() returned an unexpected result: null
+   at HarmonyLib.PatchClassProcessor.Patch()
+   at HarmonyLib.Harmony.PatchAll()
+   at Xueli.Scripts.Entry.Init()
+[WARN] [com.ritsukage.sts2-RitsuLib] [Localization][DebugCompat] Missing localization key 'IRONCLAD.title'
+"""
+
+KNOCK_MODS = MODS + [{"id": "xueli", "name": "xuelili mod", "namespaces": ["Xueli"], "assembly": "xueli", "source": "local", "active": True}]
+
+
+def test_knock_on(dll=None):
+    mods = [dict(m) for m in KNOCK_MODS]
+    mods[3]["namespaces"] = ["FoolSyllableReplace"]
+    if dll:
+        mods[0]["dll"] = str(dll)
+    blocks = logs.parse(KNOCK_ON)
+    assert not any("localization" in b["text"] for b in blocks), "noise warnings must be skipped"
+    triage.attribute_all(blocks, mods)
+    root = next(b for b in blocks if "completed with exception" in b["text"])
+    knock = [b for b in blocks if b.get("consequence")]
+    assert len(knock) == 2 and root["mods"] == ["fool_syllable_replace"] and sorted(root["root_of"]) == sorted(b["line"] for b in knock)
+    for b in knock:
+        assert b["mods"] == ["fool_syllable_replace"] and b["consequence_of"] == root["line"] and not b.get("via_patch"), b
+        assert b["patched_by"] == []     # not blamed on SilentSkin's patch of PlayCardAction.Execute
+    warn = next(b for b in blocks if "could not bind" in b["text"])
+    assert warn["kind"] == "warning" and warn["mods"] == ["xueli"]
+    assert {"type": "Hook", "member": "ModifyHpLost"}.items() <= warn["missing"][0].items(), warn["missing"]
+    fool_warn = next(b for b in blocks if "cannot repair" in b["text"])
+    assert fool_warn["missing"][0]["member"] == "MelodiesThisTurn"
+    ranked = triage.rank(blocks, logs.summarize(blocks, mods), mods, "打擊打不出去")
+    top = ranked[0]
+    assert top["id"] == "fool_syllable_replace" and top["root_cause"] and top["consequences"] == 2 and top["level"] == 3, \
+        [(r["id"], r["score"]) for r in ranked]
+    assert top["matches"][0]["root"] and "STRIKE_IRONCLAD" in top["matches"][0]["message"], top["matches"]
+    assert "invalid state" in top["reason"]
+    xl = next(r for r in ranked if r["id"] == "xueli")
+    assert xl["level"] == 2 and "PatchAll" in xl["reason"], xl
+    assert not any(r["id"] == "SilentSkinMod" for r in ranked if r["errors"])
+    prompt = triage.ai_prompt("打擊打不出去", ranked, blocks)
+    assert "ROOT CAUSE of 2" in prompt and "knock-on" in prompt
+    print("ok test_knock_on")
+
+
+def test_log_files_for_ai():
+    src = Path(tempfile.mkdtemp(prefix="sts2src_"))
+    (src / "Xueli" / "Scripts" / "Patches").mkdir(parents=True)
+    (src / "Xueli" / "Scripts" / "Entry.cs").write_text(
+        "namespace Xueli.Scripts;\npublic static class Entry\n{\n\tpublic static void Init()\n\t{\n\t\tnew Harmony(\"x\").PatchAll();\n\t}\n}\n")
+    (src / "Xueli" / "Scripts" / "Patches" / "HypnosisOverkillDamagePatch.cs").write_text(
+        "namespace Xueli.Scripts.Patches;\n[HarmonyPatch]\npublic static class HypnosisOverkillDamagePatch\n{\n"
+        "\tprivate static MethodBase TargetMethod()\n\t{\n\t\treturn AccessTools.Method(typeof(Hook), \"ModifyHpLost\");\n\t}\n}\n")
+    (src / "Xueli" / "Scripts" / "Hypnosis.cs").write_text(
+        "namespace Xueli.Scripts;\npublic static class Hypnosis\n{\n\tpublic static void Bind()\n\t{\n"
+        "\t\tLog.Warn(\"[Xueli] Hypnosis could not bind \" + name + \" for overkill suppression.\");\n\t}\n}\n")
+    idx = analyze.SourceIndex(src)
+    blocks = logs.parse(KNOCK_ON)
+    h = next(b for b in blocks if "Patching exception" in b["text"])
+    locs = fix.log_locations(idx, h)
+    assert [l["file"] for l in locs] == ["Xueli/Scripts/Patches/HypnosisOverkillDamagePatch.cs", "Xueli/Scripts/Entry.cs"], locs
+    assert locs[0]["line"] == 5, locs[0]
+    w = next(b for b in blocks if "could not bind" in b["text"])
+    assert [l["file"] for l in fix.log_locations(idx, w)] == ["Xueli/Scripts/Hypnosis.cs"]
+    print("ok test_log_files_for_ai")
+
+
+def test_patch_params():
+    sp = analyze.split_params
+    assert sp("Player issuingPlayer, string[] args") == ["Player issuingPlayer", "string[] args"]
+    assert sp("Dictionary<MapCoord, NMapPoint> ___points, ref int __result") == ["Dictionary<MapCoord, NMapPoint> ___points", "ref int __result"]
+    assert sp('[HarmonyArgument("on")] bool visible, int x = 3') == ['[HarmonyArgument("on")] bool visible', "int x = 3"]
+    m = analyze.METHOD_DECL_RE.search('[HarmonyPrefix] public static void Prefix([HarmonyArgument("on")] bool visible, string[] args) {}')
+    assert m and m["name"] == "Prefix" and "string[] args" in m["params"], m and m["params"]
+    print("ok test_patch_params")
 
 
 def test_frames():
@@ -152,6 +253,9 @@ def test_disable():
 
 if __name__ == "__main__":
     test_frames()
+    test_patch_params()
+    test_log_files_for_ai()
+    test_knock_on(build_patch_dll())
     test_patches_and_rank()
     test_disable()
     print("ALL OK")

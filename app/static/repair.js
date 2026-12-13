@@ -5,7 +5,7 @@
 // Uses helpers from app.js (h, $, api, S) and STEP_ICON from build.js.
 
 const R = { symptom: "", useAI: false, status: null, mods: [], log: null, logText: "", logPath: "", ws: null, file: null, diag: null, prop: null, timer: null };
-const KIND_TXT = { harmony: "Harmony 修補失敗", exception: "例外", godot: "Godot 錯誤", error: "錯誤" };
+const KIND_TXT = { harmony: "Harmony 修補失敗", exception: "例外", godot: "Godot 錯誤", error: "錯誤", warning: "警告" };
 const SRC_TXT = { workshop: "創意工坊", local: "mods 資料夾" };
 const ST_TXT = { imported: "已反編譯", broken: "編譯失敗", built: "編譯成功", installed: "修正版已安裝" };
 
@@ -131,6 +131,7 @@ function drawLog(out) {
         h("td", {}, h("span", { class: "tag " + (LV_CLS[m.level] || "") }, m.severity || "")),
         h("td", {}, String(m.errors), h("div", { class: "muted" }, (m.kinds || []).map((k) => KIND_TXT[k] || k).join("、"))),
         h("td", { class: "msg" },
+          m.root_cause ? h("div", {}, h("span", { class: "tag bad" }, "根源"), ` 後面 ${m.consequences} 個卡住的錯誤是它造成的`) : "",
           (m.matches || []).length ? h("div", {}, h("span", { class: "tag ok" }, "符合症狀：" + m.matches[0].labels.join("、")), " ", m.matches[0].message) : "",
           h("div", {}, m.reason || ""),
           (m.involved || []).length ? h("div", { class: "muted" }, `它修補了出錯堆疊上的 ${m.involved.map((x) => x.target).join("、")}`) : "",
@@ -175,6 +176,8 @@ function blockView(b) {
   return h("div", { class: "rblock" },
     h("div", {}, h("span", { class: "tag" }, KIND_TXT[b.kind] || b.kind), b.count > 1 ? h("span", { class: "tag" }, `×${b.count}`) : null, " ",
       b.mods && b.mods.length ? h("strong", {}, b.mods.join("、") + "：") : null, b.message),
+    b.root_of && b.root_of.length ? h("div", {}, h("span", { class: "tag bad" }, "根源"), ` 第 ${b.root_of.join("、")} 行的卡住錯誤都是這個造成的`) : null,
+    b.consequence_of ? h("div", { class: "muted" }, `連帶錯誤：這個動作在第 ${b.consequence_of} 行已經出錯，根源是 ${(b.root_mods || []).join("、") || "那個錯誤"}；先處理根源`) : null,
     b.patched_by && b.patched_by.length ? h("div", { class: "muted" }, "堆疊上的遊戲方法被這些模組修補：" + b.patched_by.map((x) => `${x.mod}（${x.target}）`).join("、")) : null,
     b.missing && b.missing.length ? h("div", { class: "muted" }, "遊戲裡找不到：" + b.missing.map((m) => `${m.type || ""}${m.member ? "." + m.member : ""}`).join("、")) : null,
     b.location ? h("div", {}, h("a", { href: "#", onclick: (e) => { e.preventDefault(); openFile(b.location.file, b.location.line); } }, `→ ${b.location.file}${b.location.line ? ":" + b.location.line : ""}`)) : null,

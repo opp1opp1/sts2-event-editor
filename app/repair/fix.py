@@ -33,6 +33,11 @@ Rules:
   adapt the call (e.g. pass a new required argument with the value that keeps old behaviour).
 - For Harmony patches: target method/field names given as strings must exist; patch method parameter names must
   match the target's parameter names; ___field parameters must name existing fields.
+- A patch class's TargetMethod() returning null means its lookup by name / parameter types found nothing in the
+  current game, and Harmony's PatchAll then stops, so every later patch of the mod is skipped too. Fix the lookup
+  with the method's current name and parameter list from the type descriptions. If the method is truly gone and
+  the patch is optional, let Prepare() return false (or skip it) when the lookup fails instead of throwing.
+- Log lines the mod printed itself ("could not bind X.Y") point at the lookup that failed.
 - If a field the mod read via reflection or ___field was replaced by something different, adapt the logic if the
   intent is clear; otherwise put it in "unresolved" instead of guessing.
 - Some compile errors are decompiler artifacts, not game changes. Rewrite them into equivalent valid C#, e.g.
@@ -123,6 +128,50 @@ def file_block(rel: str, text: str, lines_of_interest: list[int]) -> str:
     return f"=== FILE {rel} (excerpts; copy find text exactly from these) ===\n" + "\n".join(parts) + f"\n=== END {rel} ==="
 
 
+NAMED_METHOD_RE = re.compile(r"(?<![\w.])((?:[A-Za-z_][\w`]*\.)+[A-Za-z_][\w`]*)::([A-Za-z_.][\w.]*)\(")
+
+
+def log_locations(idx: "analyze.SourceIndex", b: dict, limit: int = 4) -> list[dict]:
+    """Source files a log error points at, most telling first:
+    - the mod's own methods named in the text, e.g. Harmony's
+      "Patching exception in method ...Mod.Patches.SomePatch::TargetMethod()"
+      (the patch that broke, while the stack only shows Entry.Init);
+    - every frame of the stack that is the mod's code;
+    - for a mod's own warning line, the file whose string literal it printed."""
+    out: list[dict] = []
+
+    def add(loc):
+        if loc and not any(o["file"] == loc["file"] for o in out):
+            out.append(loc)
+
+    for m in NAMED_METHOD_RE.finditer(b.get("text", "")):
+        add(idx.locate(f"{m.group(1)}.{m.group(2)}"))
+    for f in b.get("frames", []):
+        add(idx.locate(f["where"]))
+    if b.get("kind") == "warning" or not out:
+        msg = re.sub(r"^(?:\s*\[[^\]]*\])+\s*", "", b.get("headline") or b.get("message", ""))
+        # the printed text minus what was filled in at run time: try runs of
+        # plain words, longest first ("Hypnosis could not bind" from
+        # "Hypnosis could not bind Hook.ModifyHpLost for overkill suppression.")
+        cands = []
+        for run in re.findall(r"[A-Za-z][A-Za-z ,'-]*[A-Za-z]", msg):
+            words = run.split()
+            for n in range(len(words), 2, -1):
+                for i in range(len(words) - n + 1):
+                    c = " ".join(words[i:i + n])
+                    if len(c) >= 12:
+                        cands.append(c)
+        for piece in sorted(set(cands), key=len, reverse=True)[:40]:
+            for rel, text in idx.files.items():
+                k = text.find(piece)
+                if k >= 0:
+                    add({"file": rel, "line": text.count("\n", 0, k) + 1, "method": ""})
+                    break
+            if out:
+                break
+    return out[:limit]
+
+
 def gather(d: Path, st: dict, runtime: list[dict], extra_files: list[str]) -> dict:
     """Everything the AI needs, grouped by file."""
     src = workspace.src_dir(d)
@@ -137,14 +186,10 @@ def gather(d: Path, st: dict, runtime: list[dict], extra_files: list[str]) -> di
             per_file.setdefault(e["file"], []).append(e.get("line") or 1)
     rt = []
     for b in runtime:
-        loc = None
-        for f in b.get("frames", []):
-            loc = idx.locate(f["where"])
-            if loc:
-                break
-        b = dict(b, location=loc)
+        locs = log_locations(idx, b)
+        b = dict(b, location=locs[0] if locs else None, locations=locs)
         rt.append(b)
-        if loc:
+        for loc in locs:
             per_file.setdefault(loc["file"], []).append(loc.get("line") or 1)
     for i in issues:
         per_file.setdefault(i["file"], []).append(i["line"] or 1)
@@ -168,14 +213,15 @@ def build_prompt(st: dict, g: dict, files: list[str], instructions: str, first: 
         for e in errs[:80]:
             out.append(f"- {e.get('file')}:{e.get('line')} {e.get('code')}: {e.get('message')}"
                        + (f"\n    > {e['source']}" if e.get("source") else ""))
-    rts = [b for b in g["runtime"] if (b.get("location") or {}).get("file") in fs
-           or (not b.get("location") and first)]
+    rts = [b for b in g["runtime"] if any(x["file"] in fs for x in b.get("locations") or [])
+           or (not b.get("locations") and first)]
     if rts:
         out.append("Runtime errors from the game log (count = how many times):")
         for b in rts[:20]:
             loc = b.get("location")
-            out.append(f"- [{b['count']}x] {b.get('exception') or b['kind']}: {b.get('message', '')[:400]}"
-                       + (f"\n    at {loc['file']}:{loc.get('line')}" if loc else ""))
+            mine = [x for x in b.get("locations") or [] if x["file"] in fs] or ([loc] if loc else [])
+            out.append(f"- [{b['count']}x] {b.get('exception') or b['kind']}: {(b.get('headline') if b.get('kind') == 'warning' else b.get('message', '')) or ''}"[:500]
+                       + "".join(f"\n    points at {x['file']}:{x.get('line')}" for x in mine))
             raw = (b.get("text") or "").strip()
             if raw:   # the whole block: Harmony puts the real cause in inner exceptions
                 out.append("    log text:\n" + "\n".join("      " + ln for ln in raw[:1800].splitlines()))

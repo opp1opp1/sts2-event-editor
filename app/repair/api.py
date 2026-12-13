@@ -137,11 +137,7 @@ def read_logs(body: LogRequest = LogRequest()) -> dict:
     except Exception:  # noqa: BLE001
         installed = []
     blocks = logs.parse(text)
-    logs.attribute(blocks, installed)
-    try:
-        triage.trace(blocks, triage.patch_index(installed))
-    except Exception:  # noqa: BLE001 - tracing is a bonus, never break the log view
-        pass
+    triage.attribute_all(blocks, installed)
     by_mod = triage.rank(blocks, logs.summarize(blocks, installed), installed, body.symptom)
     return {"source": src, "files": logs.find_logs(logs.log_dirs())[:10], "blocks": blocks[:300],
             "by_mod": by_mod, "total": len(blocks), "symptom": body.symptom,
@@ -374,11 +370,9 @@ def diagnose(wid: str, body: Diagnose = Diagnose()) -> dict:
     cleaned = workspace.clean_decompiled(workspace.src_dir(d))
     idx = analyze.SourceIndex(workspace.src_dir(d))
     for b in blocks:
-        for f in b.get("frames", []):
-            loc = idx.locate(f["where"])
-            if loc:
-                b["location"] = loc
-                break
+        locs = fix.log_locations(idx, b)
+        if locs:
+            b["location"], b["locations"] = locs[0], locs
     game = analyze.Game(st.get("references", []))
     live, stale = analyze.live_errors((st.get("last_build") or {}).get("errors", []), idx)
     return {"compile": live, "stale_compile": stale, "cleaned": cleaned, "runtime": blocks,

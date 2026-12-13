@@ -17,6 +17,11 @@ EXC_RE = re.compile(r"(?P<type>\b(?:[A-Za-z_][\w`]*\.)*[A-Za-z_]\w*(?:Exception|
 FRAME_RE = re.compile(r"^\s*at\s+(?P<where>[^\s(][^(]*?)\s*(?:\((?P<args>[^)]*)\))?"
                       r"(?:\s+\[0x[0-9a-f]+\])?(?:\s+in\s+(?P<file>.+?):(?:line\s*)?(?P<line>\d+))?\s*$")
 GODOT_RE = re.compile(r"^\s*(?:ERROR|SCRIPT ERROR|USER ERROR|WARNING|USER WARNING):\s*(?P<msg>.+)$")
+WARN_RE = re.compile(r"^\[WARN\].*(?:(?:could not|couldn't|cannot|can't|unable to|failed to) (?:bind|find|resolve|locate|patch|load|repair|hook)|"
+                     r"\bnot found\b|找不到|綁定失敗|绑定失败)", re.I)
+ACTION_RE = re.compile(r"GameAction\s+(?P<act>\w+)\b[^\n(]*?\((?P<id>\d+)\)")
+CONSEQ_RE = re.compile(r"is in invalid state \w+|invalid state (?:Finished|Canceled|Cancelled)", re.I)
+ROOT_RE = re.compile(r"completed with exception|threw an exception|failed with exception", re.I)
 TRIGGER_RE = re.compile(r"Exception\b|HarmonyException|Patching exception|Undefined target method|"
                         r"Failed to load|could not load|Could not load|failed to load|"
                         r"^\s*(?:ERROR|SCRIPT ERROR|USER ERROR):", re.M)
@@ -25,6 +30,13 @@ MISSING_METHOD_RE = re.compile(r"Method not found:\s*'(?P<sig>[^']+)'")
 MISSING_FIELD_RE = re.compile(r"Field not found:\s*'(?P<sig>[^']+)'")
 TYPE_LOAD_RE = re.compile(r"Could not load type '(?P<type>[^']+)' from assembly '(?P<asm>[^',]+)")
 UNDEF_TARGET_RE = re.compile(r"Undefined target method for patch method (?P<patch>.+?)(?:\s*$|\s+--->)")
+# mods that log their own lookups: "could not bind Hook.ModifyHpLost", "Hook.BeforeTurnEnd not found!",
+# "cannot repair missing method Int32 MelodyCmd.MelodiesThisTurn(Player)"
+SOFT_MISSING_RE = re.compile(
+    r"(?:could not|couldn't|cannot|can't|unable to|failed to) (?:bind|find|resolve|locate|get|hook)\s+(?:method\s+|field\s+)?"
+    r"(?P<o1>[A-Z][\w`]*(?:\.[A-Z][\w`]*)*)\.(?P<n1>[A-Za-z_]\w*)"
+    r"|missing (?:method|field) (?:[\w.`<>\[\]]+\s+)?(?P<o2>[A-Z][\w`]*(?:\.[A-Z][\w`]*)*)\.(?P<n2>[A-Za-z_]\w*)"
+    r"|(?<![\w.])(?P<o3>[A-Z][\w`]*)\.(?P<n3>[A-Za-z_]\w*) not found")
 PATCHING_RE = re.compile(r"Patching exception in method (?P<target>.+?)(?:\s*$|\s+--->)")
 
 
@@ -116,6 +128,14 @@ def _missing(text: str) -> list[dict]:
         out.append({"kind": "field", "signature": sig, "type": owner, "member": name})
     for m in TYPE_LOAD_RE.finditer(text):
         out.append({"kind": "type", "signature": m["type"], "type": m["type"], "member": "", "assembly": m["asm"]})
+    seen = {(o["type"].split(".")[-1], o["member"]) for o in out}
+    for m in SOFT_MISSING_RE.finditer(text):
+        owner = m["o1"] or m["o2"] or m["o3"]
+        name = m["n1"] or m["n2"] or m["n3"]
+        if (owner.split(".")[-1], name) in seen:
+            continue
+        seen.add((owner.split(".")[-1], name))
+        out.append({"kind": "method", "signature": f"{owner}.{name}", "type": owner, "member": name})
     for m in UNDEF_TARGET_RE.finditer(text):
         out.append({"kind": "harmony_target", "signature": m["patch"].strip(), "type": "", "member": ""})
     return out
@@ -134,9 +154,12 @@ def parse(text: str) -> list[dict]:
     i, n = 0, len(lines)
     while i < n:
         line = lines[i]
+        warn = False
         if not TRIGGER_RE.search(line):
-            i += 1
-            continue
+            if not WARN_RE.search(line):
+                i += 1
+                continue
+            warn = True
         start = i
         j = i + 1
         while j < n and _continues(lines[j]) and j - start < 200:
@@ -147,8 +170,13 @@ def parse(text: str) -> list[dict]:
         em = EXC_RE.search(text_b)
         kind = "harmony" if ("Harmony" in text_b or "Patching exception" in text_b or "patch method" in text_b
                              or re.search(r"failed to patch|could not patch|patch(?:ing)? failed", text_b, re.I)) \
-            else "exception" if em else "godot" if g else "error"
+            else "exception" if em else "godot" if g else "warning" if warn else "error"
+        act = ACTION_RE.search("\n".join(body[:2]))
+        head = re.sub(r"^\s*\[(?:ERROR|WARN|INFO)\]\s*", "", line).strip()
         blocks.append({
+            "headline": head[:400],
+            "action": f"{act['act']}#{act['id']}" if act else "",
+            "consequence": bool(act and CONSEQ_RE.search(body[0] if body else "")),
             "line": start + 1, "kind": kind, "text": text_b,
             "exception": em["type"] if em else "", "message": ((em["msg"] or "") if em else (g["msg"] if g else line)).strip()[:500],
             "frames": _frames(body), "missing": _missing(text_b),
@@ -196,6 +224,38 @@ def attribute(blocks: list[dict], mods: list[dict]) -> None:
         b["mods"] = ([primary] if primary else others[:1])
         b["also"] = [m for m in others if m not in b["mods"]]
         b["mod_frame"] = mod_frame
+
+
+def link_consequences(blocks: list[dict]) -> None:
+    """A game action that crashed leaves the action queue stuck, and the game
+    then logs "... is in invalid state Finished!" for the same action (same
+    number in brackets), often several times. Those later errors only name the
+    game's own code. Point each one at the error that started it and give it
+    that error's mods, so the mod that really broke the action is blamed."""
+    roots: dict[str, dict] = {}
+    for b in sorted(blocks, key=lambda x: x["line"]):
+        a = b.get("action")
+        if not a or b.get("consequence"):
+            continue
+        cur = roots.get(a)
+        # prefer "completed with exception" (the crash itself) over other mentions
+        if cur is None or (ROOT_RE.search(b.get("headline", "")) and not ROOT_RE.search(cur.get("headline", ""))):
+            roots[a] = b
+    for b in blocks:
+        b.setdefault("root_of", [])
+    for b in blocks:
+        r = roots.get(b.get("action", "")) if b.get("consequence") else None
+        if not r or r is b:
+            continue
+        b["consequence_of"] = r["line"]
+        if b["line"] not in r["root_of"]:
+            r["root_of"].append(b["line"])
+        if r.get("mods"):
+            b["root_mods"] = list(r["mods"])
+            if b.get("mods") != r["mods"]:
+                b["also"] = [m for m in (b.get("mods") or []) + (b.get("also") or []) if m not in r["mods"]]
+            b["mods"] = list(r["mods"])
+            b.pop("via_patch", None)
 
 
 def summarize(blocks: list[dict], mods: list[dict]) -> list[dict]:

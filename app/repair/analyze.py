@@ -32,7 +32,7 @@ SPECIAL_PARAMS = {"__instance", "__result", "__state", "__args", "__originalMeth
                   "__exception", "__resultRef"}
 METHOD_DECL_RE = re.compile(
     r"(?P<attrs>(?:\[[^\]]*\]\s*)*)(?:public|private|internal|protected)?\s*static\s+[\w<>\[\],.? ]+?\s+"
-    r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>[^)]*)\)", re.S)
+    r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>(?:[^()]|\([^()]*\))*)\)", re.S)
 
 
 # ----------------------------------------------------------- source index
@@ -233,6 +233,32 @@ def static_checks(idx: SourceIndex, game: Game) -> list[dict]:
     return uniq
 
 
+def split_params(params: str) -> list[str]:
+    """'Dictionary<A, B> d, int x = 1, string[] args' -> one item per parameter
+    (commas inside <>, (), [] and quotes don't split)."""
+    out, depth, cur, quote = [], 0, [], ""
+    for ch in params:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch in "<([{":
+            depth += 1
+        elif ch in ">)]}":
+            depth -= 1
+        elif ch == "," and depth <= 0:
+            out.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    if "".join(cur).strip():
+        out.append("".join(cur).strip())
+    return [x for x in out if x]
+
+
 def check_patch(game: Game, tname: Optional[str], member: Optional[str], params: str, usings: list[str],
                 file: str, line: int, getter: bool) -> list[dict]:
     if not tname:
@@ -259,9 +285,14 @@ def check_patch(game: Game, tname: Optional[str], member: Optional[str], params:
     for x in game.base_chain(t):
         fields |= {f[0] for f in x.fields}
     tparams = {n for m in targets for _, n in m.params}
-    for p in [p.strip() for p in params.split(",") if p.strip()]:
-        p = re.sub(r"\[[^\]]*\]\s*", "", p)
+    for p in split_params(params):
+        arg = re.search(r"\[\s*HarmonyArgument\s*\(\s*(?:\"(?P<n>\w+)\"|(?P<i>\d+))", p)
+        p = re.sub(r"^\s*(?:\[[^\]]*\]\s*)+", "", p)      # attributes in front, not array brackets
         pname = p.split("=")[0].strip().split()[-1] if p.split() else ""
+        if arg:                                             # [HarmonyArgument] renames the parameter
+            if arg["i"] is not None:
+                continue
+            pname = arg["n"]
         if not pname or pname in SPECIAL_PARAMS or re.fullmatch(r"__\d+", pname):
             continue
         if pname.startswith("___"):
