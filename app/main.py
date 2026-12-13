@@ -4,7 +4,9 @@ feature the GUI has."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import re
 import shutil
 import tempfile
 import threading
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -51,7 +53,11 @@ async def auth(request: Request, call_next):
             or request.query_params.get("token", "")
         if given != tok:
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    return await call_next(request)
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        # Always revalidate (cheap: ETag), so an update never mixes new and stale scripts.
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 def _load(key: str) -> ModProject:
@@ -565,6 +571,21 @@ async def update_apply(body: ApplyUpdate = Body(default_factory=ApplyUpdate)) ->
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+_ASSET_RE = re.compile(r'(/static/[\w.-]+\.(?:js|css))"')
+
+
+def _versioned(m: re.Match) -> str:
+    f = STATIC / m.group(1).removeprefix("/static/")
+    try:
+        v = hashlib.sha1(f.read_bytes()).hexdigest()[:10]
+    except OSError:
+        return m.group(0)
+    return f'{m.group(1)}?v={v}"'
+
+
 @app.get("/", include_in_schema=False)
-def index() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
+def index() -> HTMLResponse:
+    # Script and style URLs carry a content hash: after an update the browser
+    # cannot keep an old repair.js next to a new pick.js.
+    html = _ASSET_RE.sub(_versioned, (STATIC / "index.html").read_text(encoding="utf-8"))
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})

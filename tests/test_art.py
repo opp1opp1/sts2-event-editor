@@ -282,10 +282,57 @@ def test_art_flow():
     ok(c.post("/api/repair/workspaces/ArtPack/images/reset", json={"id": "res://ArtPack/images/relic.png"}))
     assert sum(i["replaced"] for i in ok(c.get("/api/repair/workspaces/ArtPack/images"))["images"]) == 1
 
-    ok(c.post("/api/repair/workspaces/ArtPack/restore"))
-    assert not dst.exists()
+    assert ok(c.get("/api/repair/workspaces/ArtPack"))["installed_now"]["state"] == "ours"
+
+    # the author's own fix pasted over our copy; our marker file is left behind
+    files = sample_files()
+    files["res://ArtPack/scene.tscn"] = b"[gd_scene format=3] author v2\n"
+    godot_pck(dst / "ArtPack.pck", files, 3)
+    pasted = hashlib.sha256((dst / "ArtPack.pck").read_bytes()).hexdigest()
+    loc = [x for x in ok(c.get("/api/repair/mods")) if x["id"] == "ArtPack" and x["source"] == "local"][0]
+    assert loc.get("replaced") and not loc["repaired"] and loc["active"] and "別的版本" in loc["note"], loc
+    w = ok(c.get("/api/repair/workspaces/ArtPack"))
+    assert w["installed_now"]["state"] == "other" and w["installed_now"]["source"] == "local", w["installed_now"]
+    r = c.post("/api/repair/workspaces/ArtPack/restore")
+    assert r.status_code == 409 and "別的版本" in r.json()["detail"], r.text
+    assert hashlib.sha256((dst / "ArtPack.pck").read_bytes()).hexdigest() == pasted, "restore must not delete the pasted copy"
+    # open the version the game loads now: the pasted copy, pictures kept, not "installed"
+    job = ok(c.post("/api/repair/workspaces", json={"mod_id": "ArtPack", "wait": True}))
+    assert job["status"] == "succeeded", job
+    w = ok(c.get("/api/repair/workspaces/ArtPack"))
+    assert w["mod"]["source"] == "local" and w["installed_to"] == "" and w["installed_now"]["state"] == "original", (w["mod"], w["installed_now"])
+    assert sum(i["replaced"] for i in ok(c.get("/api/repair/workspaces/ArtPack/images"))["images"]) == 1
+    res = ok(c.post("/api/repair/workspaces/ArtPack/install-art"))
+    bks = list((TMP / "data" / "repair" / "ArtPack" / "backups").glob("*/ArtPack.pck"))
+    assert any(hashlib.sha256(b.read_bytes()).hexdigest() == pasted for b in bks), "the pasted copy is backed up first"
+    pk = P.read_pack(dst / "ArtPack.pck").by_name()
+    assert P.read_file(dst / "ArtPack.pck", pk["res://ArtPack/scene.tscn"]).endswith(b"author v2\n")
+    loc = [x for x in ok(c.get("/api/repair/mods")) if x["id"] == "ArtPack" and x["source"] == "local"][0]
+    assert loc["repaired"] and not loc.get("replaced")
+
+    ok(c.post("/api/repair/workspaces/ArtPack/restore"))   # a local mod: the pasted version goes back
+    assert hashlib.sha256((dst / "ArtPack.pck").read_bytes()).hexdigest() == pasted
     assert hashlib.sha256((mod / "ArtPack.pck").read_bytes()).hexdigest() == ws_sha
     print("ok test_art_flow")
+
+
+def test_is_ours_old_marker():
+    base = TMP / "oldmarker"
+    folder, ws = base / "mods" / "Old", base / "ws"
+    folder.mkdir(parents=True); (ws / "out").mkdir(parents=True)
+    (folder / "Old.json").write_text(json.dumps({"id": "Old", "has_dll": True}))
+    (folder / "Old.dll").write_bytes(b"fixed build")
+    orig = hashlib.sha256(b"broken original").hexdigest()
+    (folder / ".sts2edit-repair.txt").write_text(json.dumps({"source": "workshop", "original_sha256": orig}))
+    (ws / "state.json").write_text(json.dumps({"dll_name": "Old.dll"}))
+    assert workspace.is_ours(folder) is None                    # nothing to compare with
+    (ws / "out" / "Old.dll").write_bytes(b"fixed build")
+    assert workspace.is_ours(folder, ws) is True
+    (folder / "Old.dll").write_bytes(b"author v2")
+    assert workspace.is_ours(folder, ws) is False
+    (folder / "Old.dll").write_bytes(b"broken original")
+    assert workspace.is_ours(folder) is False                   # the unfixed original
+    print("ok test_is_ours_old_marker")
 
 
 def test_modify_mode():
@@ -359,5 +406,6 @@ if __name__ == "__main__":
     test_ctex()
     test_list_images()
     test_art_flow()
+    test_is_ours_old_marker()
     test_modify_mode()
     print("ALL OK")

@@ -24,7 +24,7 @@ function shell(main, title) {
   const side = h("div", { class: "rside" });
   box.append(h("div", { class: "rtop" }, h("h3", { style: "margin:0" }, title || "遊戲 log：找出壞掉的模組"),
     h("span", { class: "muted" }, "改好的版本只裝在你自己的 mods 資料夾，不會改到創意工坊的原檔。"),
-    h("button", { class: "small", onclick: () => { $("#repairDlg").close(); openPicker(); } }, "選擇其他模組"),
+    h("button", { class: "small", onclick: () => { $("#repairDlg").close(); openModPicker(); } }, "選擇其他模組"),
     h("span", { class: "grow" }),
     h("button", { onclick: () => $("#repairDlg").close() }, "關閉")),
   h("div", { class: "rgrid" }, side, main));
@@ -217,7 +217,7 @@ async function importMod(id, fresh) {
   if (!fresh) {
     const existing = await rq("/workspaces").catch(() => []);
     const ws = existing.find((w) => w.mod.id === id);
-    if (ws && !confirm(`重新備份並反編譯 ${id}？你在程式碼上的修改會丟掉（換過的圖會保留）。`)) return;
+    if (ws && !confirm(`用遊戲裡現在的 ${id} 重新備份並反編譯？改過的程式碼會另存一份，換過的圖會保留。`)) return;
   }
   const main = document.querySelector(".rmain"); main.innerHTML = "";
   let j;
@@ -257,6 +257,22 @@ function runJob(host, id, label, done) {
 }
 
 // ------------------------------------------------------------- workspace
+// What the game loads now, compared with this workspace (someone may have put another version in).
+function installedNote(w) {
+  const n = w.installed_now || {};
+  const where = `${n.name || w.mod.name || w.mod.id}${n.version ? " " + n.version : ""}（${SRC_TXT[n.source] || n.source || ""}）`;
+  if (n.state === "other") {
+    return h("div", { class: "warnbox" },
+      h("p", {}, `遊戲現在載入的 ${where} 跟這裡打開的不是同一份，可能是作者更新的版本，或你自己放回去的。這裡的修改還在，但沒有在遊戲裡。`),
+      h("p", { class: "muted" }, "想改新的那份：按「改用遊戲裡這份」，會重新備份和反編譯，換過的圖保留，改過的程式碼另存一份。想用你這裡改的蓋過它：照常按安裝，會先備份遊戲裡那份。"),
+      h("button", { class: "primary small", onclick: () => importMod(w.mod.id) }, "改用遊戲裡這份"));
+  }
+  if (n.state === "original" && w.installed_to) {
+    return h("p", { class: "muted" }, `你改過的版本已經不在遊戲裡，遊戲載入的是原版 ${where}。`);
+  }
+  return "";
+}
+
 async function openWorkspace(wid) {
   const main = h("div", { class: "rmain" }, h("span", { class: "spin" }), " 讀取工作區…");
   let side = shell(main, "模組");
@@ -269,7 +285,7 @@ async function openWorkspace(wid) {
     h("h4", {}, m.name || m.id), h("div", { class: "muted" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}${m.author ? " · " + m.author : ""}`),
     h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status),
       artCount ? h("span", { class: "tag" }, `換了 ${artCount} 張圖`) : null),
-    w.installed_to ? h("p", { class: "muted" }, "你的版本裝在：" + w.installed_to) : "",
+    w.installed_to && (w.installed_now || {}).state !== "other" ? h("p", { class: "muted" }, "你的版本裝在：" + w.installed_to) : "",
     code ? h("h4", {}, "程式碼") : h("p", { class: "muted" }, "這個模組沒有 dll，只有資源，可以換圖。"),
     code ? h("ul", { class: "rlist files" }, w.files.map((f) => h("li", { class: R.file && R.file.path === f.path ? "sel" : "", onclick: () => openFile(f.path) },
       f.changed ? h("b", { style: "color:var(--accent)" }, "● ") : null, f.path))) : "");
@@ -279,7 +295,7 @@ async function openWorkspace(wid) {
     code ? h("button", { onclick: () => build(false) }, "編譯檢查") : null,
     code ? h("button", { class: "primary", onclick: () => build(true) }, "編譯並安裝到遊戲") : null,
     artCount && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖裝進遊戲" }, code ? "只裝新圖（不編譯）" : "安裝到遊戲") : null,
-    w.installed_to ? h("button", { onclick: restore }, "還原原版") : null,
+    w.installed_to && ["ours", "unknown", undefined].includes((w.installed_now || {}).state) ? h("button", { onclick: restore }, "還原原版") : null,
     code ? h("button", { onclick: () => importMod(m.id) }, "重新反編譯") : null,
     h("span", { class: "grow" }),
     h("button", { class: "danger small", onclick: async () => {
@@ -288,7 +304,7 @@ async function openWorkspace(wid) {
     } }, "刪除工作區"));
   const jobHost = h("div");
   R.jobHost = jobHost;
-  main.append(bar, jobHost);
+  main.append(bar, installedNote(w), jobHost);
   if (code) main.append(aiPanel());
   main.append(artPanel());
   if (code) {

@@ -8,7 +8,7 @@
 
 const PICK = { mods: null, modsErr: "", wss: [] };
 
-async function openPicker() {
+async function openModPicker() {
   const dlg = $("#pickDlg");
   if (!dlg.open) dlg.showModal();
   const box = $("#pickBox");
@@ -72,7 +72,10 @@ function modRow(m, ownIds, projects, close) {
   const ws = PICK.wss.find((w) => w.mod.id === m.id);
   const state = [];
   if (m.repaired) state.push(h("span", { class: "tag warn" }, "你改過的版本"));
-  if (ws) state.push(h("span", { class: "tag" }, ST_TXT[ws.status] || ws.status));
+  if (m.replaced) state.push(h("span", { class: "tag" }, "已換成別的版本"));
+  const loaded = PICK.mods.find((x) => x.id === m.id && x.active !== false);
+  const gone = ws && ws.status === "installed" && !(loaded && loaded.repaired);
+  if (ws) state.push(h("span", { class: "tag" }, gone ? "改過的版本不在遊戲裡" : (ST_TXT[ws.status] || ws.status)));
   if (m.active === false) state.push(h("div", { class: "muted" }, m.note || "沒有載入"));
   else if (m.note) state.push(h("div", { class: "muted" }, m.note));
   let action;
@@ -82,7 +85,11 @@ function modRow(m, ownIds, projects, close) {
   } else if (!m.dll && !m.pck) action = h("span", { class: "muted" }, "沒有 dll 也沒有 pck");
   else {
     const label = ws ? "打開" : (m.dll ? "反編譯並打開" : "打開（只有圖片）");
-    action = h("button", { class: "small" + (ws ? " primary" : ""), onclick: () => { close(); openInstalled(m.id); } }, label);
+    action = h("button", { class: "small" + (ws ? " primary" : ""), onclick: () => {
+      // an old repair.js left in the browser cache would not have openInstalled
+      if (typeof openInstalled !== "function") { alert("瀏覽器還留著舊版的網頁檔案。請按 Ctrl+F5 重新整理後再試。"); return; }
+      close(); openInstalled(m.id);
+    } }, label);
   }
   return h("tr", { class: m.active === false ? "dim" : "" },
     h("td", {}, h("strong", {}, m.name || m.id), m.author ? h("span", { class: "muted" }, " · " + m.author) : null),
@@ -93,5 +100,5 @@ function modRow(m, ownIds, projects, close) {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-  $("#btnPick").onclick = openPicker;
+  $("#btnPick").onclick = openModPicker;
 });

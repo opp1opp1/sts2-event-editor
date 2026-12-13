@@ -197,6 +197,7 @@ curl -s -X POST $B/repair/workspaces/SomeMod/install-art
    - 本來就在 mods 資料夾的模組：先把原本的備份到 `data/repair/<id>/backups/`，再換掉。
    - 修正版資料夾裡有 `.sts2edit-repair.txt` 標記；作者之後更新了創意工坊的版本，列表會提醒你。
 6. **還原原版**：移除修正版（創意工坊模組）或放回備份（本機模組）。只會動有標記的資料夾。
+7. **遊戲裡換成別的版本**：如果你自己把作者的新版放回遊戲（或作者更新了），打開工作區會提醒「遊戲現在載入的跟這裡打開的不是同一份」。標記檔裡記了裝進去的 dll／pck 的雜湊，對不上就不算修正版：「還原原版」不會刪它，安裝前會先備份它。按「改用遊戲裡這份」會用遊戲現在載入的那份重新備份和反編譯，換過的圖保留，改過的程式碼另存在 `data/repair/<id>/old-src/`。
 
 需要 .NET SDK 和反編譯工具 ilspycmd（不需要 Godot）。沒有 ilspycmd 時按「安裝 ilspycmd」，會用 `dotnet tool install ilspycmd --version 9.1.0.7988 --tool-path data/tools` 裝在編輯器自己的資料夾，不會裝到系統裡。修好的版本只給你自己用，編輯器不會上傳或發布任何東西。
 

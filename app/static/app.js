@@ -433,6 +433,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); addAiImages(e.dataTransfer.files); };
   document.addEventListener("paste", (e) => { const files = [...e.clipboardData.files]; if (files.length) addAiImages(files); });
   await loadConfig();
-  if (!(await loadProjects()) && window.openPicker) openPicker();
+  if (!(await loadProjects()) && window.openModPicker) openModPicker();
   setInterval(() => { const dl = $("#cardIds"); if (S.project) { dl.innerHTML = ""; S.project.cards.forEach((c) => dl.append(h("option", { value: c.id }))); } }, 2000);
 });

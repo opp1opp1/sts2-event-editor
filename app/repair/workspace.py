@@ -146,6 +146,48 @@ def assembly_refs(dll: Path) -> list[str]:
     return [metadata._s(r.Name) for r in a.md.AssemblyRef.rows]
 
 
+def _shipped_hashes(folder: Path) -> dict[str, str]:
+    """sha256 of the files a fixed copy can differ in: top-level dlls and pcks."""
+    return {f.name: sha256(f) for f in sorted(folder.iterdir())
+            if f.is_file() and f.suffix.lower() in (".dll", ".pck")}
+
+
+def is_ours(folder: Path, ws: Optional[Path] = None) -> Optional[bool]:
+    """Is this folder still the copy the editor installed? False when its marker
+    file is left over but someone pasted another version over it (e.g. the
+    author's own fix). None when an old marker gives nothing to check against."""
+    mk = folder / MARKER
+    if not mk.is_file():
+        return False
+    try:
+        info = json.loads(mk.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        inst = info.get("installed")
+        if isinstance(inst, dict) and inst:
+            return all((folder / n).is_file() and sha256(folder / n) == h for n, h in inst.items())
+        # markers written before 2026-12-13 recorded no hashes: compare the dll
+        found = next(_mod_folders(folder, 0), None)
+        dll = main_dll(folder, found[2]) if found else None
+        if not dll:
+            return None
+        cur = sha256(dll)
+        if info.get("original_sha256") and cur == info["original_sha256"]:
+            return False   # that is the unfixed original, not ours
+        if ws:
+            try:
+                st = load_state(ws)
+            except (KeyError, OSError, ValueError):
+                st = {}
+            built = ws / "out" / st.get("dll_name", "") if st.get("dll_name") else None
+            if built and built.is_file():
+                return sha256(built) == cur
+    except OSError:
+        return None
+    return None
+
+
 def scan_mods(env: dict, data_dir: Path, h: Optional[Host] = None, with_namespaces: bool = True) -> list[dict]:
     h = h or Host()
     mods_dir = Path(env["mods_dir"]) if env.get("mods_dir") else None
@@ -177,10 +219,13 @@ def scan_mods(env: dict, data_dir: Path, h: Optional[Host] = None, with_namespac
             mk = folder / MARKER
             if mk.exists():
                 try:
-                    r["repaired"] = True
                     r["repair_info"] = json.loads(mk.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     pass
+                if is_ours(folder, ws_dir(data_dir, man["id"])) is False:
+                    r["replaced"] = True   # leftover marker; another version was pasted over our copy
+                else:
+                    r["repaired"] = True
             if with_namespaces and dll:
                 r["namespaces"] = root_namespaces(dll)
             out.append(r)
@@ -190,6 +235,8 @@ def scan_mods(env: dict, data_dir: Path, h: Optional[Host] = None, with_namespac
         m["active"] = not (m["source"] == "workshop" and m["id"] in local_ids)
         if m["source"] == "workshop" and not m["active"]:
             m["note"] = "mods 資料夾有同 id 的副本，遊戲會用那份"
+        if m.get("replaced"):
+            m["note"] = "這個資料夾已經換成別的版本，不是編輯器裝的那份"
     # Workshop author updated the mod after we fixed it?
     by_ws = {m["id"]: m for m in out if m["source"] == "workshop"}
     for m in out:
@@ -211,6 +258,10 @@ def find_mod(mods: list[dict], mod_id: str = "", path: str = "") -> Optional[dic
         for m in mods:
             if os.path.normcase(os.path.abspath(m["path"])) == os.path.normcase(os.path.abspath(path)):
                 return m
+    # the copy the game loads, unless it is our own fixed copy; then the Workshop original
+    for m in mods:
+        if m["id"] == mod_id and m.get("active", True) and not m.get("repaired"):
+            return m
     for pref in ("workshop", "local"):
         for m in mods:
             if m["id"] == mod_id and m["source"] == pref and not m.get("repaired"):
@@ -219,6 +270,31 @@ def find_mod(mods: list[dict], mod_id: str = "", path: str = "") -> Optional[dic
         if m["id"] == mod_id:
             return m
     return None
+
+
+def installed_now(d: Path, st: dict, mods: list[dict]) -> dict:
+    """What the game loads now for this mod id, compared with this workspace:
+    ours (the fixed copy we installed), original (the copy we decompiled),
+    other (a different version, e.g. the author's update), none."""
+    act = next((m for m in mods if m["id"] == st.get("mod", {}).get("id") and m.get("active", True)), None)
+    if not act:
+        return {"state": "none"}
+    out = {k: act.get(k, "") for k in ("name", "version", "source", "path")}
+    if act.get("repaired"):
+        out["state"] = "ours"
+        return out
+    try:
+        if st.get("dll_name") and act.get("dll"):
+            same = sha256(Path(act["dll"])) == st.get("original_sha256")
+        elif act.get("pck"):
+            ref = d / "original" / Path(act["pck"]).name
+            same = ref.is_file() and sha256(ref) == sha256(Path(act["pck"]))
+        else:
+            same = False
+    except OSError:
+        same = False
+    out["state"] = "original" if same else "other"
+    return out
 
 
 def mod_from_folder(folder: Path) -> dict:
@@ -504,7 +580,7 @@ def _carry_over(d: Path, st: dict, job: brunner.BuildJob) -> None:
         prev = load_state(d)
     except (KeyError, ValueError):
         prev = {}
-    if prev.get("installed_to") and Path(prev["installed_to"]).exists():
+    if prev.get("installed_to") and Path(prev["installed_to"]).exists() and is_ours(Path(prev["installed_to"]), d) is not False:
         st["installed_to"] = prev["installed_to"]   # a fixed copy from before is still in the game
         job.log("注意：之前修好的版本還裝在遊戲裡，重新安裝會換掉它，或按「還原原版」移除。")
     if prev.get("art"):
@@ -565,6 +641,10 @@ def run_import(job: brunner.BuildJob, d: Path, mod: dict, env: dict, mods: list[
             ilspy_csproj.rename(tmp / "ilspy-original.csproj.txt")
         for line in clean_decompiled(tmp):
             job.log("自動修正反編譯瑕疵：" + line)
+        if (d / "src").is_dir() and (d / "pristine").is_dir() and code_changed(d):
+            keep = d / "old-src" / time.strftime("%Y%m%d-%H%M%S")
+            shutil.copytree(d / "src", keep, ignore=shutil.ignore_patterns("obj", "bin"))
+            job.log(f"之前改過的程式碼另存在 {keep}")
         for sub in ("src", "pristine"):
             if (d / sub).exists():
                 shutil.rmtree(d / sub)
@@ -743,13 +823,19 @@ def install_art(d: Path, env: dict) -> dict:
 def install_copy(d: Path, st: dict, built: Optional[Path], dst: Path, job, new_pck: Optional[Path] = None) -> None:
     """original folder + new dll and/or new pck -> dst. Backs up whatever is at dst first."""
     mod = st["mod"]
-    if mod.get("source") == "workshop" and dst.exists() and not (dst / MARKER).exists():
+    foreign = dst.exists() and is_ours(dst, d) is False
+    if mod.get("source") == "workshop" and foreign:
         # someone else's local copy with the same id: keep it safe
         bk = d / "backups" / time.strftime("%Y%m%d-%H%M%S")
         shutil.copytree(dst, bk)
         job.log(f"mods 資料夾原本就有 {dst.name}，已備份到 {bk}")
-    elif mod.get("source") == "local" and dst.exists() and not (dst / MARKER).exists():
-        job.log(f"原始檔的備份在 {d / 'original'}")
+    elif mod.get("source") == "local" and foreign:
+        if (dst / MARKER).exists():   # another version was pasted over our copy
+            bk = d / "backups" / time.strftime("%Y%m%d-%H%M%S")
+            shutil.copytree(dst, bk)
+            job.log(f"{dst} 已經換成別的版本，先備份到 {bk}")
+        else:
+            job.log(f"原始檔的備份在 {d / 'original'}")
     tmp = dst.parent / f".{dst.name}.repair-tmp"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -763,6 +849,7 @@ def install_copy(d: Path, st: dict, built: Optional[Path], dst: Path, job, new_p
         "workshop_item": mod.get("workshop_item", ""), "original_sha256": st.get("original_sha256", ""),
         "fixed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "changed": [x for x, on in (("dll", bool(built)), ("pck", bool(new_pck))) if on],
+        "installed": _shipped_hashes(tmp),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         if dst.exists():
@@ -793,6 +880,11 @@ def restore(d: Path, env: dict) -> dict:
         msg = "mods 資料夾裡沒有修正版，不用還原。"
     elif not (dst / MARKER).exists():
         raise RepairError(f"{dst} 不是這個編輯器裝的修正版，不會動它。")
+    elif is_ours(dst, d) is False:
+        st["installed_to"] = ""
+        st["status"] = "imported"
+        save_state(d, st)
+        raise RepairError(f"{dst} 已經換成別的版本（不是編輯器裝的那份，可能是你放回去的作者版本），不會動它。")
     elif mod.get("source") == "workshop":
         shutil.rmtree(dst)
         msg = f"已移除 {dst}。遊戲會改回載入創意工坊的原版。"

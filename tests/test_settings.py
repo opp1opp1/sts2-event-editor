@@ -171,7 +171,27 @@ def test_error_text():
     print("ok test_error_text")
 
 
+def test_page_cache():
+    """After an update the browser must not mix a new pick.js with a stale repair.js."""
+    import hashlib
+    r = LOCAL.get("/")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+    v = hashlib.sha1((ROOT / "app" / "static" / "repair.js").read_bytes()).hexdigest()[:10]
+    assert f'/static/repair.js?v={v}"' in r.text and "/static/pick.js?v=" in r.text and "/static/style.css?v=" in r.text, r.text[:400]
+    s = LOCAL.get(f"/static/repair.js?v={v}")
+    assert s.status_code == 200 and s.headers["cache-control"] == "no-cache"
+    # the page's scripts share one global scope: a second function with the same name silently replaces the first
+    import re as _re
+    seen = {}
+    for f in sorted((ROOT / "app" / "static").glob("*.js")):
+        for name in _re.findall(r"^(?:async +)?(?:function|const|let|var|class) +([A-Za-z_$][\w$]*)", f.read_text(encoding="utf-8"), _re.M):
+            assert name not in seen, f"{name} is defined in both {seen[name]} and {f.name}"
+            seen[name] = f.name
+    print("ok test_page_cache")
+
+
 if __name__ == "__main__":
+    test_page_cache()
     test_envfile()
     test_put_get()
     test_guard_and_validation()

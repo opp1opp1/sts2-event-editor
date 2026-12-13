@@ -256,6 +256,11 @@ def get_ws(wid: str) -> dict:
     game = analyze.Game(st.get("references", []))
     st["issues"] = analyze.static_checks(idx, game)
     st["metadata_ready"] = game.ready
+    try:
+        mods = workspace.scan_mods(_env(need_dotnet=False), settings.data_dir, with_namespaces=False)
+        st["installed_now"] = workspace.installed_now(d, st, mods)
+    except Exception:  # noqa: BLE001 - game not found etc.: just no comparison
+        st["installed_now"] = {"state": "unknown"}
     return st
 
 
