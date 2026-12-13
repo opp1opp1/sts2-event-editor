@@ -1,0 +1,294 @@
+"""AI-proposed fixes for a decompiled mod. The model returns small find/replace
+edits; nothing is written until the user picks which edits to apply."""
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+
+from ..ai.client import AIError, chat_json
+from ..config import settings
+from . import analyze, workspace
+
+MAX_FILE_CHARS = 40000
+MAX_REQUEST_CHARS = 110000
+
+SYSTEM = """You repair a Slay the Spire 2 mod (C#, Godot 4 .NET, usually Harmony and BaseLib) that broke after a game update.
+The source was decompiled from the mod's DLL with ILSpy, so names of locals may be odd; do not tidy or reformat.
+You get: compiler errors against the CURRENT game assemblies, runtime errors from the game log, static checks of
+Harmony patch targets and reflection by name, and the current shape of the game types involved (from sts2.dll metadata).
+
+Rules:
+- Make the smallest change that makes the mod work with the current game and keeps its intended behaviour.
+- Use only members that the provided type descriptions show exist. If a member was renamed or changed signature,
+  adapt the call (e.g. pass a new required argument with the value that keeps old behaviour).
+- For Harmony patches: target method/field names given as strings must exist; patch method parameter names must
+  match the target's parameter names; ___field parameters must name existing fields.
+- If a field the mod read via reflection or ___field was replaced by something different, adapt the logic if the
+  intent is clear; otherwise put it in "unresolved" instead of guessing.
+- Decompiler artifacts that do not compile (e.g. compiler-generated names) may be rewritten into equivalent C#.
+- Never change the mod id, assembly name, namespaces of the mod's own public types, or localization keys.
+- Each edit: "file" (path exactly as given), "find" (text copied EXACTLY from the file, long enough to occur once),
+  "replace" (new text), "reason" (one sentence in Traditional Chinese).
+- "summary" and "unresolved" items are in Traditional Chinese.
+Return JSON only."""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "edits": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"file": {"type": "string"}, "find": {"type": "string"},
+                           "replace": {"type": "string"}, "reason": {"type": "string"}},
+            "required": ["file", "find", "replace", "reason"]}},
+        "unresolved": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary", "edits"],
+}
+
+
+def _norm(s: str) -> str:
+    return s.replace("\r\n", "\n")
+
+
+def locate_edit(text: str, find: str) -> tuple[int, int] | str:
+    """(start, end) of the single match, or an error message."""
+    find = _norm(find)
+    if not find.strip():
+        return "find 是空的"
+    n = text.count(find)
+    if n == 1:
+        i = text.index(find)
+        return i, i + len(find)
+    if n > 1:
+        return f"原文出現 {n} 次，不知道要改哪一個"
+    toks = find.split()
+    if not toks:
+        return "find 是空的"
+    rx = re.compile(r"\s+".join(re.escape(t) for t in toks))
+    hits = list(rx.finditer(text))
+    if len(hits) == 1:
+        return hits[0].start(), hits[0].end()
+    if len(hits) > 1:
+        return f"原文出現 {len(hits)} 次，不知道要改哪一個"
+    return "在檔案裡找不到要替換的原文"
+
+
+def apply_edits(text: str, edits: list[dict]) -> tuple[str, list[str]]:
+    errors = []
+    for e in edits:
+        r = locate_edit(text, e["find"])
+        if isinstance(r, str):
+            errors.append(r)
+            continue
+        text = text[:r[0]] + _norm(e["replace"]) + text[r[1]:]
+    return text, errors
+
+
+def number(text: str, start: int = 1, end: int | None = None) -> str:
+    lines = text.split("\n")
+    end = end or len(lines)
+    return "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(max(1, start), min(end, len(lines)) + 1))
+
+
+def file_block(rel: str, text: str, lines_of_interest: list[int]) -> str:
+    """Whole file if small, else windows around the lines that matter."""
+    if len(text) <= MAX_FILE_CHARS or not lines_of_interest:
+        body = text if len(text) <= MAX_FILE_CHARS else text[:MAX_FILE_CHARS] + "\n// ... (truncated)"
+        return f"=== FILE {rel} ===\n{body}\n=== END {rel} ==="
+    parts = []
+    spans = sorted({(max(1, l - 50), l + 50) for l in lines_of_interest})
+    merged: list[list[int]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    lines = text.split("\n")
+    for a, b in merged:
+        parts.append(f"--- lines {a}-{min(b, len(lines))} ---\n" + "\n".join(lines[a - 1:b]))
+    return f"=== FILE {rel} (excerpts; copy find text exactly from these) ===\n" + "\n".join(parts) + f"\n=== END {rel} ==="
+
+
+def gather(d: Path, st: dict, runtime: list[dict], extra_files: list[str]) -> dict:
+    """Everything the AI needs, grouped by file."""
+    src = workspace.src_dir(d)
+    idx = analyze.SourceIndex(src)
+    game = analyze.Game(st.get("references", []))
+    issues = analyze.static_checks(idx, game)
+    errors = [e for e in (st.get("last_build") or {}).get("errors", []) if e.get("kind") == "error"]
+    per_file: dict[str, list[int]] = {}
+    for e in errors:
+        if e.get("file") in idx.files:
+            per_file.setdefault(e["file"], []).append(e.get("line") or 1)
+    rt = []
+    for b in runtime:
+        loc = None
+        for f in b.get("frames", []):
+            loc = idx.locate(f["where"])
+            if loc:
+                break
+        b = dict(b, location=loc)
+        rt.append(b)
+        if loc:
+            per_file.setdefault(loc["file"], []).append(loc.get("line") or 1)
+    for i in issues:
+        per_file.setdefault(i["file"], []).append(i["line"] or 1)
+    for f in extra_files:
+        if f in idx.files:
+            per_file.setdefault(f, [])
+    ctx = analyze.api_context(game, errors, rt, issues, idx.files)
+    return {"idx": idx, "errors": errors, "runtime": rt, "issues": issues, "per_file": per_file, "context": ctx,
+            "game_ready": game.ready}
+
+
+def build_prompt(st: dict, g: dict, files: list[str], instructions: str) -> str:
+    mod = st["mod"]
+    out = [f"Mod: {mod.get('name')} (id {mod.get('id')}, version {mod.get('version')}, assembly {mod.get('assembly')})"]
+    if instructions.strip():
+        out.append("User's notes (what they saw in game / what they want):\n" + instructions.strip())
+    fs = set(files)
+    errs = [e for e in g["errors"] if e.get("file") in fs or not e.get("file")]
+    if errs:
+        out.append("Compiler errors against the current game:")
+        for e in errs[:80]:
+            out.append(f"- {e.get('file')}:{e.get('line')} {e.get('code')}: {e.get('message')}"
+                       + (f"\n    > {e['source']}" if e.get("source") else ""))
+    if g["runtime"]:
+        out.append("Runtime errors from the game log (count = how many times):")
+        for b in g["runtime"][:20]:
+            loc = b.get("location")
+            out.append(f"- [{b['count']}x] {b.get('exception') or b['kind']}: {b.get('message', '')[:400]}"
+                       + (f"\n    at {loc['file']}:{loc.get('line')}" if loc else ""))
+            frames = b.get("frames") or []
+            for f in frames[:6]:
+                out.append(f"      at {f['where']}")
+    iss = [i for i in g["issues"] if i["file"] in fs]
+    if iss:
+        out.append("Static checks (string names that no longer match the game):")
+        for i in iss:
+            out.append(f"- {i['file']}:{i['line']} {i['message']}")
+    ctx = g["context"]
+    if ctx["hints"]:
+        out.append("Hints from the current game assemblies:\n" + "\n".join("- " + h for h in ctx["hints"]))
+    if ctx["types"]:
+        out.append("Current game types involved (from sts2.dll and other references):\n" + "\n\n".join(ctx["types"]))
+    out.append("Files:")
+    for f in files:
+        out.append(file_block(f, _norm(g["idx"].files[f]), g["per_file"].get(f, [])))
+    return "\n\n".join(out)
+
+
+def batches(files: list[str], sizes: dict[str, int]) -> list[list[str]]:
+    out: list[list[str]] = []
+    cur: list[str] = []
+    total = 0
+    for f in files:
+        sz = min(sizes.get(f, 0), MAX_FILE_CHARS + 4000)
+        if cur and total + sz > MAX_REQUEST_CHARS:
+            out.append(cur)
+            cur, total = [], 0
+        cur.append(f)
+        total += sz
+    if cur:
+        out.append(cur)
+    return out[:6]
+
+
+async def propose(d: Path, runtime: list[dict], instructions: str = "", extra_files: list[str] | None = None) -> dict:
+    st = workspace.load_state(d)
+    g = gather(d, st, runtime, extra_files or [])
+    files = sorted(g["per_file"], key=lambda f: -len(g["per_file"][f]))
+    if not files:
+        return {"id": "", "summary": "沒有編譯錯誤、log 裡沒有這個模組的錯誤、靜態檢查也沒發現問題。"
+                "如果遊戲裡還是不對，請在「補充說明」寫你看到的狀況，或指定要看的檔案再試。",
+                "edits": [], "unresolved": [], "issues": g["issues"]}
+    if settings.ai_mock:
+        return {"id": "", "summary": "目前是離線示範模式（STS2_AI_BASE_URL=mock），AI 不會修程式。請在 .env 設定真的 AI 端點，或直接在下面手動修改。",
+                "edits": [], "unresolved": [], "issues": g["issues"]}
+    sizes = {f: len(g["idx"].files[f]) for f in files}
+    all_edits: list[dict] = []
+    summaries, unresolved = [], []
+    for group in batches(files, sizes):
+        prompt = build_prompt(st, g, group, instructions)
+        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300)
+        edits = check_edits(g["idx"].files, res.get("edits") or [], group)
+        bad = [e for e in edits if e["error"]]
+        if bad:   # one retry for edits whose find text did not match
+            fb = "\n".join(f"- edit {i}: file {e['file']}: {e['error']}. find was:\n{e['find'][:600]}"
+                           for i, e in enumerate(bad))
+            msgs += [{"role": "assistant", "content": json.dumps(res, ensure_ascii=False)},
+                     {"role": "user", "content": "These edits could not be applied:\n" + fb +
+                      "\nReturn the full corrected JSON (all edits again), copying find text exactly."}]
+            try:
+                res2 = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.1, timeout=300)
+                edits2 = check_edits(g["idx"].files, res2.get("edits") or [], group)
+                if sum(1 for e in edits2 if not e["error"]) >= sum(1 for e in edits if not e["error"]):
+                    res, edits = res2, edits2
+            except AIError:
+                pass
+        all_edits += edits
+        if res.get("summary"):
+            summaries.append(str(res["summary"]))
+        unresolved += [str(u) for u in res.get("unresolved") or []]
+    prop = {"id": uuid.uuid4().hex[:10], "created": time.time(), "summary": "\n".join(summaries),
+            "edits": all_edits, "unresolved": unresolved, "issues": g["issues"], "instructions": instructions}
+    st = workspace.load_state(d)
+    st["proposal"] = prop
+    workspace.save_state(d, st)
+    return prop
+
+
+def check_edits(files: dict[str, str], edits: list[dict], allowed: list[str]) -> list[dict]:
+    """Validate each edit alone and attach a unified diff for the GUI."""
+    out = []
+    for i, e in enumerate(edits):
+        f = str(e.get("file", "")).replace("\\", "/").lstrip("/")
+        item = {"index": i, "file": f, "find": str(e.get("find", "")), "replace": str(e.get("replace", "")),
+                "reason": str(e.get("reason", "")), "error": "", "diff": ""}
+        if f not in files:
+            item["error"] = "沒有這個檔案"
+        else:
+            text = _norm(files[f])
+            r = locate_edit(text, item["find"])
+            if isinstance(r, str):
+                item["error"] = r
+            else:
+                new = text[:r[0]] + _norm(item["replace"]) + text[r[1]:]
+                item["diff"] = "".join(difflib.unified_diff(text.splitlines(True), new.splitlines(True),
+                                                            f"a/{f}", f"b/{f}", n=3))
+                item["line"] = text.count("\n", 0, r[0]) + 1
+        out.append(item)
+    return out
+
+
+def apply_proposal(d: Path, prop_id: str, indices: list[int]) -> dict:
+    st = workspace.load_state(d)
+    prop = st.get("proposal") or {}
+    if not prop or prop.get("id") != prop_id:
+        raise workspace.RepairError("這份修改建議已經過期，請重新請 AI 提出")
+    chosen = [e for e in prop["edits"] if e["index"] in set(indices) and not e.get("error")]
+    if not chosen:
+        raise workspace.RepairError("沒有選到可以套用的修改")
+    by_file: dict[str, list[dict]] = {}
+    for e in chosen:
+        by_file.setdefault(e["file"], []).append(e)
+    changes, failed = {}, []
+    for f, es in by_file.items():
+        text = _norm(workspace.read_file(d, f))
+        new, errs = apply_edits(text, es)
+        failed += [f"{f}：{x}" for x in errs]
+        if new != text:
+            changes[f] = new
+    if not changes:
+        raise workspace.RepairError("修改都套不上：" + "；".join(failed))
+    entry = workspace.write_files(d, changes, "ai", prop.get("summary", "")[:200])
+    st = workspace.load_state(d)
+    st.pop("proposal", None)
+    workspace.save_state(d, st)
+    return {"applied": len(chosen) - len(failed), "failed": failed, "history": entry}

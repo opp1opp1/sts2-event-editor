@@ -24,6 +24,7 @@ from .ai.generator import generate, image_api_ready
 from .build import detect as bdetect
 from .build import runner as brunner
 from .config import settings
+from .repair import api as repair_api
 from .models import (Card, DeletedForeign, Event, Manifest, ModProject, Relic)
 from .validate import normalize_event, validate_project
 from .writers.base import get_writer
@@ -366,6 +367,8 @@ def export(key: str) -> Response:
 # ------------------------------------------------------------- build
 
 _jobs: dict[str, brunner.BuildJob] = {}
+repair_api.bind_jobs(_jobs)
+app.include_router(repair_api.router)
 
 
 class BuildSettings(BaseModel):

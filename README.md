@@ -132,6 +132,29 @@ curl -s -X POST $B/update/apply -H 'Content-Type: application/json' -d '{"force"
 
 產生的檔案已經自帶需要的 `using`。「模組設定 → 額外的 C# using」只給你自己手寫的程式碼用。舊版編輯器寫的 `GlobalUsings.cs` 和 `ModEntry.cs` 下次匯出時會自動更新。
 
+## 修復別人的模組
+
+遊戲改版後別人的模組壞掉，而你手上只有它的 `json`、`dll`、`pck` 時，用上面的「修復別人的模組」：
+
+1. **看 log**：先開一次遊戲，讓模組出錯，關掉遊戲後讀 `godot.log`（自動找 `%APPDATA%\SlayTheSpire2\logs` 等位置，也可以直接貼上內容）。會按模組列出錯誤：Harmony 修補失敗、找不到方法／欄位等。錯誤算在呼叫堆疊裡最內層的那個模組。
+2. **開始修復**：先把原檔備份到 `data/repair/<模組 id>/original/`，用 ilspycmd 把 dll 反編譯成 C#，再建一個對你目前的 `sts2.dll`、BaseLib 和它依賴的模組編譯的專案。
+3. **問題**：按「編譯檢查」列出編譯錯誤；另外對照遊戲的 dll，找出編譯器抓不到的地方（Harmony 修補的目標方法、參數名稱、`___欄位`，以及 `AccessTools`／`GetMethod` 用名字找的成員）；log 裡的錯誤會對到原始碼的行。
+4. **AI 修正**：把錯誤、相關程式碼和遊戲裡對應型別的實際寫法送給 `.env` 設定的 AI，它只回傳「找這段、換成那段」的修改。每一個修改都會先檢查套不套得上，顯示差異，你勾選後才寫入。也可以直接在編輯區手改，「復原上一步」可以退回。
+5. **編譯並安裝到遊戲**：只換掉 dll，`pck` 和 `json` 用原本的。
+   - 創意工坊的模組：裝成 `mods/<id>/` 的本機副本。遊戲遇到兩邊同 id 時會停用創意工坊那份，所以創意工坊的原檔完全不會改。
+   - 本來就在 mods 資料夾的模組：先把原本的備份到 `data/repair/<id>/backups/`，再換掉。
+   - 修正版資料夾裡有 `.sts2edit-repair.txt` 標記；作者之後更新了創意工坊的版本，列表會提醒你。
+6. **還原原版**：移除修正版（創意工坊模組）或放回備份（本機模組）。只會動有標記的資料夾。
+
+需要 .NET SDK 和反編譯工具 ilspycmd（不需要 Godot）。沒有 ilspycmd 時按「安裝 ilspycmd」，會用 `dotnet tool install ilspycmd --version 9.1.0.7988 --tool-path data/tools` 裝在編輯器自己的資料夾，不會裝到系統裡。修好的版本只給你自己用，編輯器不會上傳或發布任何東西。
+
+限制：
+
+- 反編譯出來的程式偶爾會有編譯不過的寫法（反編譯器的問題，不是模組的），一樣會出現在編譯錯誤裡，可以請 AI 或手動修。
+- 只重新編譯 dll。如果壞的是 `pck` 裡的場景或資源，這個流程修不到。
+- 混淆過的模組反編譯出來很難讀，AI 也比較難修。
+- 沒有做直接改 IL 的修補，全部是「反編譯 → 改 C# → 重新編譯」。
+
 ## 重新生成圖片
 
 事件圖、卡圖、遺物圖旁邊都有「重新生成」：
@@ -160,12 +183,14 @@ python3 tests/test_flow.py   # 建立→生成→手改→匯出→再匯入→A
 python3 tests/test_pck.py    # 已編譯模組（pck v2/v3）匯入
 python3 tests/test_build.py  # 模擬 Steam、dotnet、Godot：偵測、一鍵編譯安裝、錯誤解析、取消；重新生成圖片
 python3 tests/test_update.py # 檢查更新：zip 版、git 版、手改檔案保護、API
+python3 tests/test_repair.py # 修復別人的模組：假遊戲改版 → log → 反編譯 → AI 修正 → 編譯安裝 → 還原
 ```
 
-都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。
+都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。`test_repair.py` 會用真的 dotnet 和 ilspycmd 編譯一個假的 sts2.dll（v1、v2 兩版）和一個用 v1 編譯的模組；沒有這兩個工具時跳過完整流程那段。
 
 ## 還沒做的
 
 - 沒有在真的遊戲裡編譯、跑過（這台機器沒有遊戲和 .NET）。一鍵編譯的流程是用模擬的 dotnet／Godot 測的；第一次在你的電腦按下去，可能還要依錯誤調整（例如 Godot 匯出需要的設定、`UNVERIFIED` 的呼叫）。
+- 「修復別人的模組」是用假的遊戲 dll 和自己寫的測試模組在 Linux、.NET 8 上測的，還沒對真的遊戲、真的 BaseLib、Windows 跑過。
 - 移除／升級卡片的選擇介面、戰鬥事件、限定章節的寫法還沒有可靠範例。
 - 選項的條件（例如金幣不足不能選）尚未支援。

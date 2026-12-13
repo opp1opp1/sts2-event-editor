@@ -96,3 +96,20 @@ img.artcur { height: 90px; border-radius: 6px; border: 1px solid var(--line); }
 .badge.upd { color: #1a1408; background: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; }
 .commits { margin: 6px 0; padding-left: 18px; max-height: 260px; overflow: auto; }
 .commits li { margin: 3px 0; }
+dialog.full { width: 96vw; height: 92vh; max-width: none; max-height: none; padding: 0; }
+#repairBox { display: flex; flex-direction: column; height: 100%; }
+.rtop { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.rgrid { display: grid; grid-template-columns: 280px 1fr; flex: 1; min-height: 0; }
+.rside { border-right: 1px solid var(--line); padding: 10px; overflow: auto; background: var(--panel2); }
+.rside h4 { margin: 14px 0 6px; color: var(--muted); font-size: 13px; }
+.rmain { padding: 14px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+.rlist { list-style: none; margin: 0; padding: 0; }
+.rlist li { padding: 4px 6px; border-radius: 6px; cursor: pointer; word-break: break-all; font-size: 13px; }
+.rlist li:hover { background: var(--panel); } .rlist li.sel { background: #3a2f1a; color: var(--accent); }
+table.rtable { width: 100%; border-collapse: collapse; } .rtable th, .rtable td { text-align: left; padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.rtable td.msg { font-size: 12px; word-break: break-word; max-width: 420px; } .rtable tr.dim { opacity: .55; }
+.rblock { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin: 6px 0; font-size: 13px; word-break: break-word; }
+.redit { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin: 8px 0; } .redit.bad { opacity: .7; }
+.redit label { display: flex; color: var(--text); font-size: 13px; margin: 0; }
+pre.diff span.add { color: var(--ok); } pre.diff span.del { color: var(--danger); }
+textarea.rcode { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; line-height: 18px; white-space: pre; tab-size: 4; }

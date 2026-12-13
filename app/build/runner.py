@@ -44,12 +44,16 @@ class BuildCancelled(Exception):
 
 
 class BuildJob:
-    def __init__(self, key: str, mod_id: str):
+    def __init__(self, key: str, mod_id: str, steps: Optional[list[tuple[str, str]]] = None):
         self.id = uuid.uuid4().hex[:12]
+        self.step_labels = dict(steps or STEPS)
+        self.kind = "build"
         self.key = key
         self.mod_id = mod_id
         self.status = "running"          # running | succeeded | failed | cancelled
-        self.steps = [{"id": s, "label": l, "status": "pending"} for s, l in STEPS]
+        self.steps = [{"id": s, "label": l, "status": "pending"} for s, l in (steps or STEPS)]
+        self.result: dict = {}
+        self.report_fn: Optional[Callable[["BuildJob"], str]] = None
         self.lines: list[str] = []
         self.errors: list[dict] = []
         self.warnings: list[dict] = []
@@ -77,7 +81,7 @@ class BuildJob:
             if s["id"] == sid:
                 s["status"] = status
         if status == "running":
-            label = dict(STEPS)[sid]
+            label = self.step_labels.get(sid, sid)
             self.log(f"==> {label}")
 
     def to_dict(self, since: int = 0) -> dict:
@@ -85,13 +89,13 @@ class BuildJob:
             lines = self.lines[since:]
             n = len(self.lines)
         return {
-            "id": self.id, "project": self.key, "mod_id": self.mod_id,
+            "id": self.id, "kind": self.kind, "project": self.key, "mod_id": self.mod_id, "result": self.result,
             "status": self.status, "steps": self.steps, "failed_step": self.failed_step,
             "lines": lines, "next": n, "errors": self.errors, "warnings": self.warnings[:50],
             "warning_count": len(self.warnings), "notes": self.notes, "diagnosis": self.diagnosis,
             "installed_to": self.installed_to, "build_dir": self.build_dir,
             "started": self.started, "finished": self.finished,
-            "report_text": report_text(self) if self.status in ("failed",) else "",
+            "report_text": (self.report_fn or report_text)(self) if self.status in ("failed",) else "",
         }
 
     def cancel(self) -> None:
