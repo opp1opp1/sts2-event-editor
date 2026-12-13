@@ -494,19 +494,54 @@ def clean_decompiled(root: Path) -> list[str]:
     return touched
 
 
+STATE_KEYS = ("id", "name", "version", "author", "source", "path", "manifest", "dll", "pck", "dependencies",
+              "assembly", "workshop_item", "namespaces")
+
+
+def _carry_over(d: Path, st: dict, job: brunner.BuildJob) -> None:
+    """Keep what a re-import must not forget: an installed copy, replaced pictures."""
+    try:
+        prev = load_state(d)
+    except (KeyError, ValueError):
+        prev = {}
+    if prev.get("installed_to") and Path(prev["installed_to"]).exists():
+        st["installed_to"] = prev["installed_to"]   # a fixed copy from before is still in the game
+        job.log("注意：之前修好的版本還裝在遊戲裡，重新安裝會換掉它，或按「還原原版」移除。")
+    if prev.get("art"):
+        st["art"] = prev["art"]
+        job.log(f"保留之前換過的 {len(prev['art'])} 張圖。")
+
+
+def _import_art_only(job: brunner.BuildJob, d: Path, mod: dict) -> None:
+    """A mod with no dll (only a pck): nothing to decompile, pictures can still be replaced."""
+    for key in ("decompile", "project"):
+        job.step(key, "skipped")
+    src_dir(d).mkdir(exist_ok=True)
+    st = {"id": d.name, "mod": {k: mod.get(k) for k in STATE_KEYS}, "dll_name": "", "original_sha256": "",
+          "code": False, "references": [], "missing_references": [], "created": time.time(), "updated": time.time(),
+          "status": "imported", "history": [], "last_build": {}, "installed_to": ""}
+    _carry_over(d, st, job)
+    save_state(d, st)
+    job.log("這個模組沒有 dll，只有資源；可以換圖，沒有程式可以改。")
+    job.status = "succeeded"
+    job.result = {"workspace": d.name}
+    job.finished = time.time()
+
+
 def run_import(job: brunner.BuildJob, d: Path, mod: dict, env: dict, mods: list[dict],
                ilspy: str, dotnet: str) -> None:
     cur = "copy"
     try:
-        if not mod.get("dll"):
-            raise RepairError("這個模組沒有 dll（可能只有資源 pck），沒有程式可以修。")
         d.mkdir(parents=True, exist_ok=True)
         job.step(cur, "running")
         copy_tree(Path(mod["path"]), d / "original")
-        dll_name = Path(mod["dll"]).name
-        orig_dll = d / "original" / dll_name
         job.log(f"原始模組備份在：{d / 'original'}")
         job.step(cur, "done")
+        if not mod.get("dll"):
+            _import_art_only(job, d, mod)
+            return
+        dll_name = Path(mod["dll"]).name
+        orig_dll = d / "original" / dll_name
 
         cur = "decompile"
         job.step(cur, "running")
@@ -544,21 +579,13 @@ def run_import(job: brunner.BuildJob, d: Path, mod: dict, env: dict, mods: list[
         tf = target_framework(ilspy_text, sdk_major(dotnet))
         write_csproj(d, Path(mod["dll"]).stem, tf, refs, extra_items(ilspy_text))
         st = {
-            "id": d.name, "mod": {k: mod.get(k) for k in ("id", "name", "version", "author", "source", "path",
-                                                         "manifest", "dll", "pck", "dependencies", "assembly",
-                                                         "workshop_item", "namespaces")},
+            "id": d.name, "mod": {k: mod.get(k) for k in STATE_KEYS}, "code": True,
             "dll_name": dll_name, "original_sha256": sha256(orig_dll), "target_framework": tf,
             "ilspy_csproj": ilspy_text, "references": [str(p) for p in refs], "missing_references": missing,
             "created": time.time(), "updated": time.time(), "status": "imported", "history": [],
             "last_build": {}, "installed_to": "",
         }
-        try:
-            prev = load_state(d)
-        except (KeyError, ValueError):
-            prev = {}
-        if prev.get("installed_to") and Path(prev["installed_to"]).exists():
-            st["installed_to"] = prev["installed_to"]   # a fixed copy from before is still in the game
-            job.log("注意：之前修好的版本還裝在遊戲裡，重新編譯安裝會換掉它，或按「還原原版」移除。")
+        _carry_over(d, st, job)
         save_state(d, st)
         job.log(f"編譯專案：{tf}，引用 {len(refs)} 個 dll")
         job.step(cur, "done")
@@ -627,7 +654,8 @@ def run_build(job: brunner.BuildJob, d: Path, env: dict, mods: list[dict], dotne
         else:
             job.step(cur, "running")
             dst = installed_dst(st, env)
-            install_copy(d, st, built, dst, job)
+            new_pck = _art_pck(d, st, job)
+            install_copy(d, st, built, dst, job, new_pck)
             st["installed_to"] = str(dst)
             job.installed_to = str(dst)
             job.step(cur, "done")
@@ -651,8 +679,69 @@ def run_build(job: brunner.BuildJob, d: Path, env: dict, mods: list[dict], dotne
         save_state(d, st)
 
 
-def install_copy(d: Path, st: dict, built: Path, dst: Path, job: brunner.BuildJob) -> None:
-    """original folder + new dll -> dst. Backs up whatever is at dst first."""
+def _art_pck(d: Path, st: dict, job) -> Optional[Path]:
+    from . import art   # late import: art imports this module
+    try:
+        p = art.build_pck(d, st)
+    except (art.ArtError, ValueError) as e:
+        raise RepairError(f"重新打包 pck 失敗：{e}") from e
+    if p:
+        job.log(f"重新打包 pck：{art.summary(st)}")
+    return p
+
+
+def code_changed(d: Path) -> bool:
+    return any(f["changed"] for f in list_files(d))
+
+
+def fresh_build(d: Path, st: dict) -> Optional[Path]:
+    """The dll of the last successful build, if it is newer than every source edit."""
+    if (st.get("last_build") or {}).get("status") != "succeeded" or not st.get("dll_name"):
+        return None
+    dll = d / "out" / st["dll_name"]
+    if not dll.is_file():
+        dll = d / "out" / (Path(st["dll_name"]).stem + ".dll")
+    if not dll.is_file():
+        return None
+    s = src_dir(d)
+    newest = max((p.stat().st_mtime for p in s.rglob("*.cs") if not p.relative_to(s).as_posix().startswith(("obj/", "bin/"))),
+                 default=0)
+    return dll if dll.stat().st_mtime >= newest else None
+
+
+class _Log:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def log(self, line: str) -> None:
+        self.lines.append(line)
+
+
+def install_art(d: Path, env: dict) -> dict:
+    """Install the mod with only its pictures changed (no compile needed),
+    or with the last compiled dll if the code was edited and built since."""
+    st = load_state(d)
+    built = None
+    if st.get("code", True) and st.get("dll_name") and code_changed(d):
+        built = fresh_build(d, st)
+        if not built:
+            raise RepairError("程式碼也改過，但還沒編譯成功。請按「編譯並安裝到遊戲」，新的圖會一起裝上。")
+    log = _Log()
+    new_pck = _art_pck(d, st, log)
+    if not new_pck and not built:
+        raise RepairError("沒有換過任何圖，也沒有改過程式，不需要安裝。")
+    dst = installed_dst(st, env)
+    install_copy(d, st, built, dst, log, new_pck)
+    st["installed_to"] = str(dst)
+    st["status"] = "installed"
+    st["updated"] = time.time()
+    save_state(d, st)
+    return {"installed_to": str(dst), "log": log.lines,
+            "message": f"已安裝到 {dst}。重新啟動殺戮尖塔2就會載入。"}
+
+
+def install_copy(d: Path, st: dict, built: Optional[Path], dst: Path, job, new_pck: Optional[Path] = None) -> None:
+    """original folder + new dll and/or new pck -> dst. Backs up whatever is at dst first."""
     mod = st["mod"]
     if mod.get("source") == "workshop" and dst.exists() and not (dst / MARKER).exists():
         # someone else's local copy with the same id: keep it safe
@@ -665,11 +754,15 @@ def install_copy(d: Path, st: dict, built: Path, dst: Path, job: brunner.BuildJo
     if tmp.exists():
         shutil.rmtree(tmp)
     shutil.copytree(d / "original", tmp, ignore=shutil.ignore_patterns(MARKER))
-    shutil.copy2(built, tmp / st["dll_name"])
+    if built:
+        shutil.copy2(built, tmp / st["dll_name"])
+    if new_pck:
+        shutil.copy2(new_pck, tmp / new_pck.name)
     (tmp / MARKER).write_text(json.dumps({
         "tool": "StS2 Event Editor mod repair", "source": mod.get("source"), "original_path": mod.get("path"),
         "workshop_item": mod.get("workshop_item", ""), "original_sha256": st.get("original_sha256", ""),
         "fixed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "changed": [x for x, on in (("dll", bool(built)), ("pck", bool(new_pck))) if on],
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         if dst.exists():
@@ -688,7 +781,8 @@ def install_copy(d: Path, st: dict, built: Path, dst: Path, job: brunner.BuildJo
     except PermissionError as e:
         shutil.rmtree(tmp, ignore_errors=True)
         raise RepairError(f"無法寫入 {dst}：檔案可能被遊戲占用。請先關閉殺戮尖塔2再試。（{e}）") from e
-    job.log(f"安裝到 {dst}（pck 和其他檔案沿用原版，只換 {st['dll_name']}）")
+    swapped = [x for x in ((st["dll_name"] if built else ""), (new_pck.name if new_pck else "")) if x]
+    job.log(f"安裝到 {dst}（其他檔案沿用原版，換了 {'、'.join(swapped)}）")
 
 
 def restore(d: Path, env: dict) -> dict:

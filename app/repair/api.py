@@ -6,14 +6,14 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from ..ai.client import AIError
 from ..build import detect as bdetect
 from ..build import runner as brunner
 from ..config import settings
-from . import analyze, disable, fix, logs, metadata, triage, workspace
+from . import analyze, art, disable, fix, logs, metadata, triage, workspace
 
 router = APIRouter(prefix="/api/repair", tags=["repair"])
 JOBS: dict[str, brunner.BuildJob] = {}
@@ -211,10 +211,7 @@ class ImportRequest(BaseModel):
 async def import_mod(body: ImportRequest) -> dict:
     """Back up the mod, decompile its dll and set up a project that compiles
     against the current game. Overwrites an earlier workspace of the same id."""
-    env = _env()
-    ilspy = workspace.find_ilspy(settings.data_dir)
-    if not ilspy["ok"]:
-        raise HTTPException(412, {"message": ilspy["message"], "missing": ["ilspycmd"]})
+    env = _env(need_dotnet=False)
     installed = workspace.scan_mods(env, settings.data_dir)
     mod = workspace.find_mod(installed, body.mod_id, body.path)
     if not mod and body.path:
@@ -232,13 +229,19 @@ async def import_mod(body: ImportRequest) -> dict:
                                                            "workshop_item": info.get("workshop_item", "")}
         else:
             raise HTTPException(409, "這是之前修過的副本；原始模組已經不在了，請先在工作區按「還原原版」")
+    ilspy = {"ok": True, "path": ""}
+    if mod.get("dll"):   # a pck-only mod needs no decompiler and no .NET SDK
+        env = _env()
+        ilspy = workspace.find_ilspy(settings.data_dir)
+        if not ilspy["ok"]:
+            raise HTTPException(412, {"message": ilspy["message"], "missing": ["ilspycmd"]})
     wid = workspace.safe_id(mod["id"])
     _busy(wid)
     d = workspace.ws_dir(settings.data_dir, wid)
     job = brunner.BuildJob(wid, mod["id"], workspace.IMPORT_STEPS)
     job.kind = "repair-import"
     job.report_fn = workspace.report_text
-    res = _start(job, workspace.run_import, d, mod, env, installed, ilspy["path"], env["items"]["dotnet"]["path"])
+    res = _start(job, workspace.run_import, d, mod, env, installed, ilspy["path"], env["items"]["dotnet"].get("path", ""))
     res["workspace"] = wid
     return await _maybe_wait(job.id, res, body.wait)
 
@@ -321,9 +324,11 @@ class BuildRepair(BaseModel):
 async def build(wid: str, body: BuildRepair = BuildRepair()) -> dict:
     """Compile the (edited) source against the current game; optionally install."""
     d = _ws(wid)
+    st = workspace.load_state(d)
+    if st.get("code") is False:
+        raise HTTPException(400, "這個模組沒有程式（只有 pck），換好圖後按「安裝到遊戲」就好。")
     env = _env()
     _busy(wid)
-    st = workspace.load_state(d)
     installed = workspace.scan_mods(env, settings.data_dir)
     job = brunner.BuildJob(wid, st["mod"]["id"], workspace.BUILD_STEPS)
     job.kind = "repair-build"
@@ -380,6 +385,8 @@ def diagnose(wid: str, body: Diagnose = Diagnose()) -> dict:
 
 
 class FixRequest(BaseModel):
+    mode: str = Field("fix", description="fix = repair errors (compile, log, static checks); "
+                      "modify = change the mod as `instructions` describe (e.g. weaker numbers), errors ignored")
     instructions: str = Field("", description="what you saw in game / what you want changed")
     files: list[str] = Field(default_factory=list, description="extra files the AI should look at")
     log_path: str = ""
@@ -391,8 +398,16 @@ class FixRequest(BaseModel):
 async def ai_fix(wid: str, body: FixRequest) -> dict:
     """Ask the configured AI for edits. Nothing changes until /apply."""
     d = _ws(wid)
-    runtime = _runtime_for(d, Diagnose(log_path=body.log_path, log_text=body.log_text)) if body.use_log else []
+    if workspace.load_state(d).get("code") is False:
+        raise HTTPException(400, "這個模組沒有程式（只有 pck），只能換圖。")
     try:
+        if body.mode == "modify":
+            if not body.instructions.strip():
+                raise HTTPException(400, "請寫想怎麼改，例如「這張卡太強，傷害改成 6」。")
+            return await fix.propose_change(d, body.instructions, body.files)
+        if body.mode != "fix":
+            raise HTTPException(400, "mode 要是 fix 或 modify")
+        runtime = _runtime_for(d, Diagnose(log_path=body.log_path, log_text=body.log_text)) if body.use_log else []
         return await fix.propose(d, runtime, body.instructions, body.files)
     except AIError as e:
         raise HTTPException(502, str(e)) from None
@@ -409,3 +424,63 @@ def apply(wid: str, body: ApplyRequest) -> dict:
         return fix.apply_proposal(_ws(wid), body.proposal_id, body.edits)
     except workspace.RepairError as e:
         raise HTTPException(400, str(e)) from None
+
+
+# ----------------------------------------------------------------- pictures
+
+@router.get("/workspaces/{wid}/images")
+def images(wid: str) -> dict:
+    """Pictures in the mod's pck (from the workspace backup), with size, format and whether replaced."""
+    d = _ws(wid)
+    return art.ws_images(d, workspace.load_state(d))
+
+
+@router.get("/workspaces/{wid}/images/preview")
+def image_preview(wid: str, id: str, which: str = "current", max: int = 0) -> Response:
+    """PNG of one picture: `current` = the replacement if there is one, `original` = as in the mod."""
+    d = _ws(wid)
+    try:
+        png = art.preview_png(d, workspace.load_state(d), id, which, max)
+    except art.ArtError as e:
+        raise HTTPException(404, str(e)) from None
+    if png is None:
+        raise HTTPException(415, "這張圖是顯示卡壓縮格式，這裡沒辦法預覽（換圖還是可以）")
+    return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/workspaces/{wid}/images/replace")
+async def image_replace(wid: str, id: str = Form(...), fit: str = Form("cover"),
+                        file: UploadFile = File(...)) -> dict:
+    """Upload a new picture; it is fitted to the original size (cover = fill and crop,
+    contain = fit inside with transparent edges, stretch). Installed with /install-art or /build."""
+    d = _ws(wid)
+    data = await file.read()
+    if len(data) > 30 * 1024 * 1024:
+        raise HTTPException(413, "圖片太大（上限 30 MB）")
+    try:
+        return art.replace_image(d, workspace.load_state(d), id, data, fit)
+    except art.ArtError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+class ImageId(BaseModel):
+    id: str
+
+
+@router.post("/workspaces/{wid}/images/reset")
+def image_reset(wid: str, body: ImageId) -> dict:
+    d = _ws(wid)
+    return art.reset_image(d, workspace.load_state(d), body.id)
+
+
+@router.post("/workspaces/{wid}/install-art")
+def install_art(wid: str) -> dict:
+    """Install a local copy with the new pictures without compiling. If the code
+    was edited too, uses the last successful build (or asks you to build)."""
+    d = _ws(wid)
+    env = _env(need_dotnet=False)
+    _busy(wid)
+    try:
+        return workspace.install_art(d, env)
+    except workspace.RepairError as e:
+        raise HTTPException(409, str(e)) from None

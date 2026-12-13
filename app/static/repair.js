@@ -1,8 +1,9 @@
 "use strict";
-// "Fix someone else's mod": read the game log, decompile a mod's dll, find what
-// no longer matches the current game, let the AI propose edits, rebuild, install
-// a local fixed copy (the Workshop files are never touched), restore.
-// Uses helpers from app.js (h, $, api, S) and STEP_ICON from build.js.
+// Someone else's installed mod: read the game log to find which mod breaks,
+// decompile a mod's dll into a workspace, change it (AI by description, by
+// hand, pictures in its pck) or repair it (AI from errors), rebuild, install a
+// local copy (the Workshop files are never touched), restore.
+// Uses helpers from app.js (h, $, api, S, token) and STEP_ICON from build.js.
 
 const R = { symptom: "", useAI: false, status: null, mods: [], log: null, logText: "", logPath: "", ws: null, file: null, diag: null, prop: null, timer: null };
 const KIND_TXT = { harmony: "Harmony 修補失敗", exception: "例外", godot: "Godot 錯誤", error: "錯誤", warning: "警告" };
@@ -18,11 +19,12 @@ async function openRepair() {
   await refreshHome();
 }
 
-function shell(main) {
+function shell(main, title) {
   const box = $("#repairBox"); box.innerHTML = "";
   const side = h("div", { class: "rside" });
-  box.append(h("div", { class: "rtop" }, h("h3", { style: "margin:0" }, "修復別人的模組"),
-    h("span", { class: "muted" }, "修好的版本只裝在你自己的 mods 資料夾，不會改到創意工坊的原檔。"),
+  box.append(h("div", { class: "rtop" }, h("h3", { style: "margin:0" }, title || "遊戲 log：找出壞掉的模組"),
+    h("span", { class: "muted" }, "改好的版本只裝在你自己的 mods 資料夾，不會改到創意工坊的原檔。"),
+    h("button", { class: "small", onclick: () => { $("#repairDlg").close(); openPicker(); } }, "選擇其他模組"),
     h("span", { class: "grow" }),
     h("button", { onclick: () => $("#repairDlg").close() }, "關閉")),
   h("div", { class: "rgrid" }, side, main));
@@ -40,7 +42,7 @@ async function refreshHome() {
   let wss = [];
   try { wss = await rq("/workspaces"); } catch (_) { /* none yet */ }
   if (wss.length) {
-    side.append(h("h4", {}, "修復中的模組"), h("ul", { class: "rlist" }, wss.map((w) =>
+    side.append(h("h4", {}, "打開過的模組"), h("ul", { class: "rlist" }, wss.map((w) =>
       h("li", { onclick: () => openWorkspace(w.id) }, h("strong", {}, w.mod.name || w.id), " ",
         h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status)))));
   }
@@ -185,7 +187,7 @@ function blockView(b) {
 }
 
 function drawMods() {
-  const sec = h("section", { class: "panel" }, h("h2", {}, "2. 或直接選一個已安裝的模組"));
+  const sec = h("section", { class: "panel" }, h("h2", {}, "2. 打開一個已安裝的模組（修 BUG、改數值、換圖）"));
   if (!R.mods.length) { sec.append(h("p", { class: "muted" }, "mods 資料夾和創意工坊都沒有找到模組。")); return sec; }
   sec.append(h("table", { class: "rtable" }, h("tr", {}, h("th", {}, "模組"), h("th", {}, "版本"), h("th", {}, "來源"), h("th", {})),
     R.mods.map((m) => h("tr", { class: m.active === false ? "dim" : "" },
@@ -194,17 +196,37 @@ function drawMods() {
         m.upstream_changed ? h("div", { class: "warnbox" }, "作者已經更新了創意工坊的版本。可以先「還原原版」試試新版，還壞的話再重新修。") : null,
         m.note ? h("div", { class: "muted" }, m.note) : null),
       h("td", {}, m.version || ""), h("td", {}, SRC_TXT[m.source] || m.source, m.workshop_item ? h("div", { class: "muted" }, m.workshop_item) : null),
-      h("td", {}, m.dll ? h("button", { class: "small", onclick: () => importMod(m.id) }, m.repaired ? "繼續修" : "開始修復") : h("span", { class: "muted" }, "沒有 dll"))))));
+      h("td", {}, m.dll || m.pck ? h("button", { class: "small", onclick: () => openInstalled(m.id) }, m.workspace || m.repaired ? "打開" : "開始修復") : h("span", { class: "muted" }, "沒有 dll 也沒有 pck"))))));
   return sec;
 }
 
-async function importMod(id) {
+// Open an installed mod: its workspace if there is one, else back it up and decompile it first.
+async function openInstalled(id) {
+  const dlg = $("#repairDlg");
+  if (!dlg.open) dlg.showModal();
   const existing = await rq("/workspaces").catch(() => []);
   const ws = existing.find((w) => w.mod.id === id);
-  if (ws && confirm(`${id} 已經有修復工作區了。按「確定」打開它；按「取消」重新反編譯（會丟掉之前改的程式碼）。`)) { openWorkspace(ws.id); return; }
+  if (ws) { await openWorkspace(ws.id); return; }
+  const main = h("div", { class: "rmain" });
+  const side = shell(main, "打開模組：" + id);
+  try { R.status = await rq("/status"); drawStatus(side); } catch (_) { /* shown by the import error */ }
+  await importMod(id, true);
+}
+
+async function importMod(id, fresh) {
+  if (!fresh) {
+    const existing = await rq("/workspaces").catch(() => []);
+    const ws = existing.find((w) => w.mod.id === id);
+    if (ws && !confirm(`重新備份並反編譯 ${id}？你在程式碼上的修改會丟掉（換過的圖會保留）。`)) return;
+  }
   const main = document.querySelector(".rmain"); main.innerHTML = "";
   let j;
-  try { j = await rq("/workspaces", { method: "POST", json: { mod_id: id } }); } catch (e) { main.append(h("p", { class: "warnbox" }, detail(e))); return; }
+  try { j = await rq("/workspaces", { method: "POST", json: { mod_id: id } }); }
+  catch (e) {
+    main.append(h("p", { class: "warnbox" }, detail(e)));
+    if (/ilspycmd/.test(e.message)) main.append(h("p", { class: "muted" }, "左邊「反編譯工具」按「安裝 ilspycmd」之後再打開一次。"));
+    return;
+  }
   runJob(main, j.id, `備份並反編譯 ${id}`, (job) => { if (job.status === "succeeded") openWorkspace(j.workspace); });
 }
 
@@ -237,36 +259,124 @@ function runJob(host, id, label, done) {
 // ------------------------------------------------------------- workspace
 async function openWorkspace(wid) {
   const main = h("div", { class: "rmain" }, h("span", { class: "spin" }), " 讀取工作區…");
-  const side = shell(main);
+  let side = shell(main, "模組");
   try { R.ws = await rq(`/workspaces/${wid}`); } catch (e) { main.textContent = detail(e); return; }
   R.prop = null;
-  const w = R.ws, m = w.mod;
-  side.append(h("button", { class: "small", onclick: refreshHome }, "← 回到 log 和模組列表"),
-    h("h4", {}, m.name || m.id), h("div", { class: "muted" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}`),
-    h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status)),
-    w.installed_to ? h("p", { class: "muted" }, "修正版在：" + w.installed_to) : "",
-    h("h4", {}, "程式碼"),
-    h("ul", { class: "rlist files" }, w.files.map((f) => h("li", { class: R.file && R.file.path === f.path ? "sel" : "", onclick: () => openFile(f.path) },
-      f.changed ? h("b", { style: "color:var(--accent)" }, "● ") : null, f.path))));
+  const w = R.ws, m = w.mod, code = w.code !== false;
+  side = shell(main, "模組：" + (m.name || m.id));
+  const artCount = Object.keys(w.art || {}).length;
+  side.append(h("button", { class: "small", onclick: refreshHome }, "← 遊戲 log"),
+    h("h4", {}, m.name || m.id), h("div", { class: "muted" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}${m.author ? " · " + m.author : ""}`),
+    h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status),
+      artCount ? h("span", { class: "tag" }, `換了 ${artCount} 張圖`) : null),
+    w.installed_to ? h("p", { class: "muted" }, "你的版本裝在：" + w.installed_to) : "",
+    code ? h("h4", {}, "程式碼") : h("p", { class: "muted" }, "這個模組沒有 dll，只有資源，可以換圖。"),
+    code ? h("ul", { class: "rlist files" }, w.files.map((f) => h("li", { class: R.file && R.file.path === f.path ? "sel" : "", onclick: () => openFile(f.path) },
+      f.changed ? h("b", { style: "color:var(--accent)" }, "● ") : null, f.path))) : "");
   main.innerHTML = "";
+  const codeChanged = w.files.some((f) => f.changed);
   const bar = h("div", { class: "row" },
-    h("button", { onclick: () => build(false) }, "編譯檢查"),
-    h("button", { class: "primary", onclick: () => build(true) }, "編譯並安裝到遊戲"),
+    code ? h("button", { onclick: () => build(false) }, "編譯檢查") : null,
+    code ? h("button", { class: "primary", onclick: () => build(true) }, "編譯並安裝到遊戲") : null,
+    artCount && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖裝進遊戲" }, code ? "只裝新圖（不編譯）" : "安裝到遊戲") : null,
     w.installed_to ? h("button", { onclick: restore }, "還原原版") : null,
-    h("button", { onclick: () => importMod(m.id) }, "重新反編譯"),
+    code ? h("button", { onclick: () => importMod(m.id) }, "重新反編譯") : null,
     h("span", { class: "grow" }),
     h("button", { class: "danger small", onclick: async () => {
-      if (!confirm("刪除這個工作區（反編譯出來的程式和你的修改）？原本的模組不受影響。")) return;
+      if (!confirm("刪除這個工作區（反編譯出來的程式、你的修改和換過的圖）？原本的模組不受影響。")) return;
       try { await rq(`/workspaces/${wid}`, { method: "DELETE" }); refreshHome(); } catch (e) { alert(detail(e)); }
     } }, "刪除工作區"));
   const jobHost = h("div");
-  const diag = h("section", { class: "panel" }, h("h2", {}, "問題"), h("span", { class: "spin" }));
-  const ai = aiPanel();
-  const editor = h("section", { class: "panel", id: "rEditor" }, h("h2", {}, "編輯"), h("p", { class: "muted" }, "從左邊選一個檔案，或點問題旁的連結。"));
-  main.append(bar, jobHost, diag, ai, editor);
   R.jobHost = jobHost;
-  loadDiag(diag);
-  if (R.file && w.files.some((f) => f.path === R.file.path)) openFile(R.file.path, R.file.line);
+  main.append(bar, jobHost);
+  if (code) main.append(aiPanel());
+  main.append(artPanel());
+  if (code) {
+    const diag = h("section", { class: "panel" }, h("h2", {}, "問題"), h("span", { class: "spin" }));
+    const editor = h("section", { class: "panel", id: "rEditor" }, h("h2", {}, "編輯"), h("p", { class: "muted" }, "從左邊選一個檔案，或點問題旁的連結。"));
+    main.append(diag, editor);
+    loadDiag(diag);
+    if (R.file && w.files.some((f) => f.path === R.file.path)) openFile(R.file.path, R.file.line);
+  }
+}
+
+async function installArt() {
+  const host = R.jobHost; host.innerHTML = "";
+  host.append(h("p", {}, h("span", { class: "spin" }), " 重新打包 pck 並安裝…"));
+  try {
+    const r = await rq(`/workspaces/${R.ws.id}/install-art`, { method: "POST" });
+    await openWorkspace(R.ws.id);
+    R.jobHost.append(h("section", { class: "panel" }, h("p", {}, "✓ " + r.message), h("pre", { class: "code log" }, (r.log || []).join("\n"))));
+  } catch (e) { host.innerHTML = ""; host.append(h("p", { class: "warnbox" }, detail(e))); }
+}
+
+// ------------------------------------------------------------- pictures
+const FIT_TXT = { cover: "填滿（多的裁掉）", contain: "完整放入（空白透明）", stretch: "拉伸成原尺寸" };
+
+function previewUrl(id, which, max) {
+  const q = new URLSearchParams({ id, which: which || "current", max: String(max || 0), t: String(Date.now()) });
+  if (token()) q.set("token", token());
+  return `/api/repair/workspaces/${R.ws.id}/images/preview?${q}`;
+}
+
+function artPanel() {
+  const sec = h("section", { class: "panel", id: "rArt" }, h("h2", {}, "圖片"), h("span", { class: "spin" }));
+  loadArt(sec);
+  return sec;
+}
+
+async function loadArt(sec, keepFilter) {
+  let r;
+  try { r = await rq(`/workspaces/${R.ws.id}/images`); } catch (e) { sec.lastChild.replaceWith(h("p", {}, detail(e))); return; }
+  sec.innerHTML = "";
+  sec.append(h("h2", {}, "圖片"));
+  if (r.message) { sec.append(h("p", { class: "muted" }, r.message)); return; }
+  if (!r.images.length) { sec.append(h("p", { class: "muted" }, `${r.pck} 裡沒有找到圖片。`)); return; }
+  const fit = h("select", {}, Object.entries(FIT_TXT).map(([k, v]) => h("option", { value: k }, v)));
+  fit.value = R.fit || "cover";
+  fit.onchange = () => { R.fit = fit.value; };
+  const filter = h("input", { placeholder: "搜尋檔名或資料夾", value: keepFilter || "", style: "max-width:240px" });
+  const grid = h("div", { class: "imggrid" });
+  const status = h("span", { class: "muted" });
+  let showAll = false;
+  const draw = () => {
+    const q = filter.value.trim().toLowerCase();
+    const list = r.images.filter((it) => !q || it.id.toLowerCase().includes(q));
+    grid.innerHTML = "";
+    const shown = showAll ? list : list.slice(0, 48);
+    for (const it of shown) grid.append(imgCard(it, fit, status, () => loadArt(sec, filter.value)));
+    if (list.length > shown.length) grid.append(h("button", { class: "small", onclick: () => { showAll = true; draw(); } }, `顯示全部 ${list.length} 張`));
+  };
+  filter.oninput = draw;
+  const n = r.images.filter((x) => x.replaced).length;
+  sec.append(h("p", { class: "muted" }, `${r.pck} 裡有 ${r.images.length} 張圖${n ? `，換了 ${n} 張` : ""}。上傳的圖會自動縮放成原圖的尺寸。`
+      + "換好後按上面的「安裝到遊戲」或「編譯並安裝到遊戲」才會進遊戲；原本的 pck 有備份，「還原原版」或「還原這張」都能改回來。"),
+    h("div", { class: "row" }, "尺寸不同時：", fit, filter, status), grid);
+  draw();
+}
+
+function imgCard(it, fit, status, reload) {
+  const file = h("input", { type: "file", accept: "image/*", hidden: true });
+  file.onchange = async () => {
+    if (!file.files.length) return;
+    const fd = new FormData();
+    fd.append("id", it.id); fd.append("fit", fit.value); fd.append("file", file.files[0]);
+    status.textContent = "上傳中…";
+    try { await rq(`/workspaces/${R.ws.id}/images/replace`, { method: "POST", body: fd }); status.textContent = `已換掉 ${it.label}`; reload(); }
+    catch (e) { status.textContent = detail(e); }
+  };
+  const pic = it.previewable || it.replaced
+    ? h("img", { src: previewUrl(it.id, "current", 240), alt: it.label, loading: "lazy", title: "按一下看原圖", onclick: () => window.open(previewUrl(it.id, "original", 0), "_blank") })
+    : h("div", { class: "noprev" }, "顯示卡壓縮格式，無法預覽");
+  return h("figure", { class: "imgcard" + (it.replaced ? " changed" : "") }, pic,
+    h("figcaption", {}, h("strong", { title: it.id }, it.label), h("div", { class: "muted" }, `${it.width}×${it.height} · ${it.format || ""}`),
+      it.folder ? h("div", { class: "muted small" }, it.folder) : null,
+      h("div", { class: "row" },
+        h("button", { class: "small", onclick: () => file.click() }, it.replaced ? "再換一次" : "換圖"),
+        it.replaced ? h("button", { class: "small", onclick: async () => {
+          try { await rq(`/workspaces/${R.ws.id}/images/reset`, { method: "POST", json: { id: it.id } }); reload(); } catch (e) { status.textContent = detail(e); }
+        } }, "還原這張") : null),
+      file));
 }
 
 async function loadDiag(sec) {
@@ -313,35 +423,43 @@ async function restore() {
   openWorkspace(R.ws.id);
 }
 
-// -------------------------------------------------------------- AI fix
+// ------------------------------------------------------- AI change / fix
 function aiPanel() {
-  const ins = h("textarea", { rows: 3, placeholder: "可以補充你在遊戲裡看到什麼，例如「拿到遺物後沒反應」「打開地圖就閃退」。留空也可以，AI 會看編譯錯誤、log 和上面的問題。" });
+  const ins = h("textarea", { rows: 3, placeholder: "想怎麼改？例如「鋼鐵之心太強了，傷害改成 6、升級加 2」「這個遺物每回合只觸發一次」。\n修 BUG 時可以寫你在遊戲裡看到的狀況，例如「拿到遺物後沒反應」，也可以留空。" });
   const useLog = h("input", { type: "checkbox", checked: true });
   const out = h("div");
-  const go = h("button", { class: "primary", onclick: async () => {
-    go.disabled = true;
-    out.innerHTML = '<span class="spin"></span> AI 正在看程式碼，每個有問題的檔案問一次，可能要幾分鐘…';
+  const ask = async (mode, btn) => {
+    if (mode === "modify" && !ins.value.trim()) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, "請先寫想怎麼改。")); return; }
+    btn.disabled = true;
+    out.innerHTML = mode === "modify" ? '<span class="spin"></span> AI 正在找相關的程式並提出修改…'
+      : '<span class="spin"></span> AI 正在看程式碼，每個有問題的檔案問一次，可能要幾分鐘…';
     try {
       R.prop = await rq(`/workspaces/${R.ws.id}/ai-fix`, { method: "POST",
-        json: { instructions: ins.value, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
+        json: { mode, instructions: ins.value, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
           files: R.file ? [R.file.path] : [] } });
       drawProposal(out);
     } catch (e) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, detail(e))); }
-    go.disabled = false;
-  } }, "請 AI 提出修正");
-  return h("section", { class: "panel" }, h("h2", {}, "AI 修正"), ins,
-    h("div", { class: "row" }, go, h("label", {}, useLog, " 一起看遊戲 log"),
-      h("span", { class: "muted" }, "AI 只會提出修改，你勾選並按套用之前不會動到程式碼。")),
-    S.cfg ? h("p", { class: "muted" }, `修復用模型：${S.cfg.repair_model || "未設定"}（推理：${({ default: "模型預設", off: "關閉", low: "低", medium: "中", high: "高" })[S.cfg.repair_reasoning] || S.cfg.repair_reasoning || "預設"}） `,
+    btn.disabled = false;
+  };
+  const change = h("button", { class: "primary", onclick: () => ask("modify", change) }, "照描述修改");
+  const repair = h("button", { onclick: () => ask("fix", repair) }, "修復 BUG");
+  return h("section", { class: "panel" }, h("h2", {}, "用 AI 修改"), ins,
+    h("div", { class: "row" }, change, repair, h("label", { title: "修復 BUG 時一起看遊戲 log" }, useLog, " 修 BUG 時一起看遊戲 log")),
+    h("p", { class: "muted" }, "「照描述修改」會找出跟你描述有關的檔案（左邊點開的檔案會優先）；「修復 BUG」看編譯錯誤、log 和下面的問題。AI 只會提出修改，你勾選並按套用之前不會動到程式碼。"),
+    S.cfg ? h("p", { class: "muted" }, `用的模型：${S.cfg.repair_model || "未設定"}（推理：${({ default: "模型預設", off: "關閉", low: "低", medium: "中", high: "高" })[S.cfg.repair_reasoning] || S.cfg.repair_reasoning || "預設"}） `,
       h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAISettings(); } }, "換模型")) : "", out);
 }
 
 function drawProposal(out) {
   out.innerHTML = "";
   const P = R.prop;
+  if (P.mode === "modify") {
+    if ((P.matched || []).length) out.append(h("p", { class: "muted" }, "從模組的文字找到：" + P.matched.map((x) => `${x.text}（${x.key}）`).join("、")));
+    if ((P.files || []).length) out.append(h("p", { class: "muted" }, "看了這些檔案：" + P.files.join("、") + (P.pick_note ? `。${P.pick_note}` : "")));
+  }
   if (P.summary) out.append(h("p", { style: "white-space:pre-wrap" }, P.summary));
   for (const u of P.unresolved || []) out.append(h("p", { class: "warnbox" }, "沒把握的地方：" + u));
-  for (const f of P.failures || []) out.append(h("p", { class: "warnbox" }, `${f.files.join("、")}：AI 這次沒回好，${f.error}。可以再按一次「請 AI 提出修正」重試。`));
+  for (const f of P.failures || []) out.append(h("p", { class: "warnbox" }, `${f.files.join("、")}：AI 這次沒回好，${f.error}。可以再按一次重試。`));
   if (!P.edits || !P.edits.length) return;
   const boxes = [];
   out.append(...P.edits.map((e) => {

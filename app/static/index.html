@@ -9,15 +9,13 @@
 <body>
 <header>
   <strong class="brand">殺戮尖塔2 事件編輯器</strong>
-  <select id="projectSelect" title="專案"></select>
-  <button id="btnNew">新增模組</button>
-  <button id="btnImport">匯入模組</button>
+  <button id="btnPick" class="pick" title="自己的模組和遊戲裡裝的模組都在這裡選"><span class="muted">模組：</span><span id="curMod">選擇模組</span> ▾</button>
   <button id="btnSettings">模組設定</button>
   <button id="btnExport" title="下載模組原始碼 zip（自己編譯用）">匯出原始碼</button>
   <button id="btnBuild" class="primary" title="編譯、打包並複製到遊戲的 mods 資料夾">編譯並安裝到遊戲</button>
   <button id="btnPaths" title="遊戲、dotnet、Godot 的位置">路徑設定</button>
   <button id="btnAI" title="選模型、推理程度、端點和金鑰，存檔立刻生效">AI 設定</button>
-  <button id="btnRepair" title="看遊戲 log、反編譯別人壞掉的模組、修好後裝成你自己的副本">修復別人的模組</button>
+  <button id="btnRepair" title="讀遊戲 log，找出是哪個模組壞掉，可以暫時停用">看遊戲 log</button>
   <span class="grow"></span>
   <button id="updBadge" class="badge upd" hidden title="按一下看新版內容">有新版可用</button>
   <span id="aiBadge" class="badge"></span>
@@ -94,8 +92,13 @@
   <div id="aiBox"></div>
 </dialog>
 
+<dialog id="pickDlg" class="wide">
+  <div id="pickBox"></div>
+</dialog>
+
 <script src="/static/update.js"></script>
 <script src="/static/settings.js"></script>
 <script src="/static/repair.js"></script>
+<script src="/static/pick.js"></script>
 </body>
 </html>

@@ -261,9 +261,10 @@ def batches(files: list[str], sizes: dict[str, int]) -> list[list[str]]:
     return out[:MAX_REQUESTS]
 
 
-async def _ask(st: dict, g: dict, group: list[str], instructions: str, first: bool) -> dict:
-    prompt = build_prompt(st, g, group, instructions, first)
-    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+async def _ask(st: dict, g: dict, group: list[str], instructions: str, first: bool,
+               system: str = SYSTEM, prompt: str | None = None) -> dict:
+    prompt = prompt if prompt is not None else build_prompt(st, g, group, instructions, first)
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300, max_tokens=MAX_TOKENS,
                           model=settings.repair_model, reasoning=settings.repair_reasoning, hint=HINT)
     edits = check_edits(g["idx"].files, res.get("edits") or [], group)
@@ -329,6 +330,225 @@ async def propose(d: Path, runtime: list[dict], instructions: str = "", extra_fi
     prop = {"id": uuid.uuid4().hex[:10], "created": time.time(), "summary": "\n".join(summaries),
             "edits": all_edits, "unresolved": unresolved, "failures": failures, "issues": g["issues"],
             "instructions": instructions, "requests": len(groups)}
+    st = workspace.load_state(d)
+    st["proposal"] = prop
+    workspace.save_state(d, st)
+    return prop
+
+
+# ------------------------------------------------- change on request (modify)
+
+CHANGE_SYSTEM = """You change a Slay the Spire 2 mod (C#, Godot 4 .NET, usually BaseLib and Harmony) the way the player
+asks, e.g. make a card weaker, change a relic's numbers, remove or alter an effect. The source was decompiled from the
+mod's DLL with ILSpy, so names of locals may be odd; do not tidy or reformat.
+
+Rules:
+- Change only what the request needs and keep everything else exactly as it is. Do not fix unrelated things.
+- Numbers are usually set in a constructor, in dynamic variable definitions (e.g. `new DamageVar(10m)`,
+  `new BlockVar(...)`, CanonicalVars) or fields; the upgrade amount is usually in an OnUpgrade/Upgrade method.
+  Change the base value, and the upgrade too when the request implies it.
+- The text shown in game lives in the mod's localization inside its pck, which you cannot edit. If the matched text
+  below writes a number literally instead of using a variable such as {Damage}, say in "unresolved" that the shown text
+  will still say the old number (give the key).
+- Keep the code compiling: use only members already used in these files.
+- Never change the mod id, class names, namespaces or localization keys.
+- If the request is unclear or the place to change is not in the given files, explain in "unresolved" instead of guessing.
+- Each edit: "file" (path exactly as given), "find" (text copied EXACTLY from the file, long enough to occur once),
+  "replace" (new text), "reason" (one sentence in Traditional Chinese).
+- "summary" and "unresolved" items are in Traditional Chinese.
+Return JSON only."""
+
+PICK_SYSTEM = """You pick which source files of a decompiled Slay the Spire 2 mod must be read and changed to do what the
+player asks. You get the request, in-game names that matched the mod's localization, and an outline of every file.
+Return JSON: {"files": [paths, most relevant first, at most 6, only from the list], "reason": "one sentence in Traditional Chinese"}."""
+
+PICK_SCHEMA = {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}},
+                                                "reason": {"type": "string"}}, "required": ["files"]}
+MAX_CHANGE_FILES = 6
+_MEMBER_RE = re.compile(r"^\s*(?:(?:public|private|protected|internal|override|static|virtual|async|sealed|abstract|new)\s+)+"
+                        r"[\w<>\[\],.?\s]*?\b(?P<name>[A-Za-z_]\w*)\s*[({=;]", re.M)
+_DECL_RE = re.compile(r"\b(?:class|struct|record|enum)\s+(?P<name>[A-Za-z_]\w*)(?:\s*:\s*(?P<base>[^{\n]+))?")
+_TAG_RE = re.compile(r"\[/?\w+[^\]]*\]|\{[^}]*\}")
+
+
+def _canon(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def outline(idx: "analyze.SourceIndex", limit: int = 400) -> list[str]:
+    out = []
+    for rel, text in list(idx.files.items())[:limit]:
+        decls = [f"{m['name']}" + (f" : {m['base'].strip()[:60]}" if m["base"] else "") for m in _DECL_RE.finditer(text)][:3]
+        members = list(dict.fromkeys(m["name"] for m in _MEMBER_RE.finditer(text)))[:12]
+        out.append(f"- {rel}: {'; '.join(decls) or '(no types)'}" + (f" | {', '.join(members)}" if members else ""))
+    return out
+
+
+def loc_hits(pck: Path | None, text: str, limit: int = 12) -> list[dict]:
+    """Localization entries whose shown text the player's request mentions
+    (e.g. a card's Chinese name), so we know which class they mean."""
+    if not pck:
+        return []
+    from ..importers import pck as pckmod
+    try:
+        files = pckmod.read_pack(pck).by_name()
+    except (pckmod.PckError, OSError):
+        return []
+    low = text.lower()
+    hits: list[dict] = []
+    seen: set[str] = set()
+    for name, e in files.items():
+        if "/localization/" not in name or not name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(pckmod.read_file(pck, e).decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key, val in data.items():
+            if not isinstance(val, str) or key in seen:
+                continue
+            core = _TAG_RE.sub("", val).strip()
+            if len(core) < 2 or len(core) > 40:
+                continue
+            ascii_only = core.isascii()
+            if (ascii_only and len(core) >= 4 and core.lower() in low) or (not ascii_only and core in text):
+                seen.add(key)
+                hits.append({"key": key, "text": val, "file": name})
+    hits.sort(key=lambda h: -len(_TAG_RE.sub("", h["text"])))
+    hits = hits[:limit]
+    # the other strings of the same thing (description shows whether numbers are variables)
+    for h in hits:
+        ent = h["key"].split(".")[0]
+        try:
+            data = json.loads(pckmod.read_file(pck, files[h["file"]]).decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError, KeyError):
+            data = {}
+        h["related"] = {k: v for k, v in data.items() if isinstance(v, str) and k.split(".")[0] == ent and k != h["key"]}
+    return hits
+
+
+def files_for_hits(idx: "analyze.SourceIndex", hits: list[dict]) -> list[str]:
+    out: list[str] = []
+    for h in hits:
+        ent = h["key"].split(".")[0]
+        ent = ent.split("-", 1)[1] if "-" in ent else ent
+        want = _canon(ent)
+        if not want:
+            continue
+        for tname, rels in idx.simple.items():
+            if _canon(tname) == want:
+                out += [r for r in rels if r not in out]
+    return out
+
+
+def keyword_files(idx: "analyze.SourceIndex", text: str, limit: int = MAX_CHANGE_FILES) -> list[str]:
+    words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", text)}
+    scored = []
+    for rel, src in idx.files.items():
+        low = src.lower()
+        score = sum(3 for w in words if w in rel.lower()) + sum(low.count(w) for w in words)
+        if score:
+            scored.append((score, rel))
+    return [r for _s, r in sorted(scored, key=lambda x: (-x[0], x[1]))[:limit]]
+
+
+async def pick_files(st: dict, idx: "analyze.SourceIndex", instructions: str, hits: list[dict],
+                     extra: list[str]) -> tuple[list[str], str]:
+    chosen = [f for f in extra if f in idx.files]
+    chosen += [f for f in files_for_hits(idx, hits) if f not in chosen]
+    note = ""
+    if len(chosen) < MAX_CHANGE_FILES and len(idx.files) > len(chosen):
+        if len(idx.files) <= 3:
+            chosen += [f for f in idx.files if f not in chosen]
+        elif not settings.ai_mock:
+            mod = st["mod"]
+            prompt = "\n\n".join([
+                f"Mod: {mod.get('name')} (id {mod.get('id')})",
+                "Player's request:\n" + instructions.strip(),
+                ("In-game names in the request (localization key = text):\n"
+                 + "\n".join(f"- {h['key']} = {h['text']}" for h in hits)) if hits else "",
+                ("Already chosen: " + ", ".join(chosen)) if chosen else "",
+                "Files:\n" + "\n".join(outline(idx))])
+            try:
+                res = await chat_json([{"role": "system", "content": PICK_SYSTEM}, {"role": "user", "content": prompt}],
+                                      PICK_SCHEMA, "pick_files", temperature=0.1, timeout=180, max_tokens=1024,
+                                      model=settings.repair_model, reasoning=settings.repair_reasoning, hint=HINT)
+                picked = [str(f).replace("\\", "/").lstrip("/") for f in res.get("files") or []]
+                chosen += [f for f in picked if f in idx.files and f not in chosen]
+                note = str(res.get("reason") or "")
+            except AIError as e:
+                note = f"AI 挑檔案失敗（{e}），改用關鍵字找"
+        if len(chosen) < 1:
+            chosen += [f for f in keyword_files(idx, instructions) if f not in chosen]
+    return chosen[:MAX_CHANGE_FILES], note
+
+
+def build_change_prompt(st: dict, idx: "analyze.SourceIndex", files: list[str], instructions: str, hits: list[dict]) -> str:
+    mod = st["mod"]
+    out = [f"Mod: {mod.get('name')} (id {mod.get('id')}, version {mod.get('version')}, assembly {mod.get('assembly')})",
+           "What the player wants changed:\n" + instructions.strip()]
+    if hits:
+        lines = []
+        for h in hits:
+            lines.append(f"- {h['key']} = {h['text']}  ({h['file']})")
+            for k, v in list(h.get("related", {}).items())[:6]:
+                lines.append(f"    {k} = {v[:300]}")
+        out.append("Localization entries the request refers to (read-only; in the pck):\n" + "\n".join(lines))
+    out.append("Files:")
+    for f in files:
+        out.append(file_block(f, _norm(idx.files[f]), []))
+    return "\n\n".join(out)
+
+
+async def propose_change(d: Path, instructions: str, extra_files: list[str] | None = None) -> dict:
+    """Edits that change the mod as the player describes (no errors needed)."""
+    from . import art
+    st = workspace.load_state(d)
+    src = workspace.src_dir(d)
+    workspace.clean_decompiled(src)
+    idx = analyze.SourceIndex(src)
+    hits = loc_hits(art.ws_pck(d, st), instructions)
+    files, note = await pick_files(st, idx, instructions, hits, extra_files or [])
+    base = {"mode": "modify", "matched": [{"key": h["key"], "text": h["text"]} for h in hits], "files": files,
+            "pick_note": note, "issues": []}
+    if settings.ai_mock:
+        return base | {"id": "", "summary": "目前是離線示範模式（STS2_AI_BASE_URL=mock），AI 不會改程式。請在 AI 設定填真的端點，或直接在下面手動修改。",
+                       "edits": [], "unresolved": []}
+    if not files:
+        return base | {"id": "", "summary": "找不到和你的描述有關的檔案。請在左邊點開要改的檔案再按一次，或在描述裡寫出卡片/遺物的名字。",
+                       "edits": [], "unresolved": []}
+    sizes = {f: len(idx.files[f]) for f in files}
+    groups = batches(files, sizes)
+    g = {"idx": idx}
+    sem = asyncio.Semaphore(PARALLEL)
+
+    async def one(group: list[str]):
+        async with sem:
+            try:
+                return await _ask(st, g, group, instructions, True, CHANGE_SYSTEM,
+                                  build_change_prompt(st, idx, group, instructions, hits))
+            except AIError as e:
+                return {"error": str(e)}
+
+    results = await asyncio.gather(*(one(grp) for grp in groups))
+    all_edits, summaries, unresolved, failures = [], [], [], []
+    for group, r in zip(groups, results):
+        if "error" in r:
+            failures.append({"files": group, "error": r["error"]})
+            continue
+        all_edits += r["edits"]
+        if r["res"].get("summary"):
+            summaries.append(str(r["res"]["summary"]))
+        unresolved += [str(u) for u in r["res"].get("unresolved") or []]
+    if failures and len(failures) == len(groups):
+        raise AIError(failures[0]["error"])
+    for i, e in enumerate(all_edits):
+        e["index"] = i
+    prop = base | {"id": uuid.uuid4().hex[:10], "created": time.time(), "summary": "\n".join(summaries),
+                   "edits": all_edits, "unresolved": unresolved, "failures": failures,
+                   "instructions": instructions, "requests": len(groups)}
     st = workspace.load_state(d)
     st["proposal"] = prop
     workspace.save_state(d, st)

@@ -62,17 +62,17 @@ async function loadConfig() {
 }
 async function loadProjects(selectKey) {
   const list = await api("/api/projects");
-  const sel = $("#projectSelect");
-  sel.innerHTML = "";
-  sel.append(h("option", { value: "" }, list.length ? "— 選擇模組 —" : "（還沒有模組）"));
-  for (const p of list) sel.append(h("option", { value: p.key }, `${p.name} (${p.events} 事件)`));
+  S.projects = list;
   const want = selectKey || localStorage.getItem("sts2key");
-  if (want && list.some((p) => p.key === want)) { sel.value = want; await loadProject(want); }
+  if (want && list.some((p) => p.key === want)) { await loadProject(want); return true; }
+  $("#curMod").textContent = "選擇模組";
+  return false;
 }
 function applySummary(sum) {
   S.key = sum.key; S.project = sum.project; S.issues = sum.issues || [];
   if (!S.lang || !langs().includes(S.lang)) S.lang = langs().includes("zht") ? "zht" : langs()[0];
   localStorage.setItem("sts2key", S.key);
+  $("#curMod").textContent = S.project.manifest.name || S.project.manifest.id;
   renderSidebar();
 }
 async function loadProject(key) {
@@ -422,9 +422,6 @@ async function exportMod() {
 // ---------------------------------------------------------------- init
 window.addEventListener("DOMContentLoaded", async () => {
   document.body.append(h("datalist", { id: "cardIds" }));
-  $("#projectSelect").onchange = (e) => { S.sel = null; loadProject(e.target.value); };
-  $("#btnNew").onclick = newProjectDialog;
-  $("#btnImport").onclick = importDialog;
   $("#btnSettings").onclick = settingsDialog;
   $("#btnExport").onclick = exportMod;
   $("#btnGenerate").onclick = runGenerate;
@@ -436,6 +433,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); addAiImages(e.dataTransfer.files); };
   document.addEventListener("paste", (e) => { const files = [...e.clipboardData.files]; if (files.length) addAiImages(files); });
   await loadConfig();
-  await loadProjects();
+  if (!(await loadProjects()) && window.openPicker) openPicker();
   setInterval(() => { const dl = $("#cardIds"); if (S.project) { dl.innerHTML = ""; S.project.cards.forEach((c) => dl.append(h("option", { value: c.id }))); } }, 2000);
 });

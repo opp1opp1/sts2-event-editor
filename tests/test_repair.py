@@ -239,7 +239,17 @@ def test_end_to_end():
     (ws_mod / "CoolMod.json").write_text(json.dumps({
         "id": "CoolMod", "name": "Cool Mod", "author": "someone", "version": "1.2.0", "has_dll": True,
         "has_pck": True, "dependencies": []}))
-    (ws_mod / "CoolMod.pck").write_bytes(b"GDPC fake pck bytes")
+    from app.importers import pck as pckmod
+    from app.repair import art
+    from PIL import Image
+    pckmod.make_pack(ws_mod / "CoolMod.pck", {
+        "res://CoolMod/art/relic.png.import": b'[remap]\nimporter="texture"\ntype="CompressedTexture2D"\n'
+                                              b'path="res://.godot/imported/relic.png-11111111111111111111111111111111.ctex"\n',
+        "res://.godot/imported/relic.png-11111111111111111111111111111111.ctex": art.ctex_encode(Image.new("RGBA", (64, 64), (0, 0, 255, 255))),
+        "res://CoolMod/localization/zht/relics.json": json.dumps({"COOLMOD-HIT_RELIC.title": "痛擊護符",
+                                                                 "COOLMOD-HIT_RELIC.description": "每回合造成 {Damage} 點傷害。"},
+                                                                ensure_ascii=False).encode()})
+    orig_pck = (ws_mod / "CoolMod.pck").read_bytes()
     ws_sha = hashlib.sha256(mod_dll.read_bytes()).hexdigest()
     os.environ["STS2_GAME_DIR"] = str(game)
     os.environ["STS2_DOTNET"] = DOTNET
@@ -353,11 +363,37 @@ def test_end_to_end():
     r = c.put("/api/repair/workspaces/CoolMod/file", json={"path": "../../escape.cs", "text": "x"})
     assert r.status_code == 400
 
-    # compile + install as a local copy
+    # "change it the way I describe" (AI faked): the relic's in-game name finds the class
+    async def fake_change(messages, schema, schema_name="", **kw):
+        prompt = messages[1]["content"]
+        if schema_name == "pick_files":
+            return {"files": ["CoolMod/HitPatch.cs"], "reason": "名字對到"}
+        assert messages[0]["content"] == fix.CHANGE_SYSTEM and "痛擊護符太強" in prompt and "{Damage}" in prompt
+        return {"summary": "傷害減半", "edits": [{"file": "CoolMod/Entry.cs", "find": "Damage(3, 2, false)",
+                                                 "replace": "Damage(2, 2, false)", "reason": "調弱"}]}
+    fix.chat_json = fake_change
+    prop = ok(c.post("/api/repair/workspaces/CoolMod/ai-fix", json={"mode": "modify", "instructions": "痛擊護符太強，傷害少一點",
+                                                                     "files": ["CoolMod/Entry.cs"]}))
+    assert prop["mode"] == "modify" and prop["files"][0] == "CoolMod/Entry.cs" and prop["matched"][0]["text"] == "痛擊護符", prop
+    ok(c.post("/api/repair/workspaces/CoolMod/apply", json={"proposal_id": prop["id"], "edits": [0]}))
+    assert c.post("/api/repair/workspaces/CoolMod/ai-fix", json={"mode": "modify"}).status_code == 400
+
+    # a new picture, then: code changed but not built -> install-art refuses
+    import io as _io
+    up = _io.BytesIO(); Image.new("RGBA", (10, 10), (255, 0, 0, 255)).save(up, "PNG")
+    ok(c.post("/api/repair/workspaces/CoolMod/images/replace", data={"id": "res://CoolMod/art/relic.png"},
+              files={"file": ("r.png", up.getvalue(), "image/png")}))
+    assert c.post("/api/repair/workspaces/CoolMod/install-art").status_code == 409
+
+    # compile + install as a local copy (new dll and the repacked pck)
     b = ok(c.post("/api/repair/workspaces/CoolMod/build", json={"wait": True, "install": True}))
     assert b["status"] == "succeeded", "\n".join(b["lines"][-30:])
     dst = game / "mods" / "CoolMod"
-    assert (dst / "CoolMod.dll").exists() and (dst / "CoolMod.pck").read_bytes() == b"GDPC fake pck bytes"
+    assert (dst / "CoolMod.dll").exists() and (dst / "CoolMod.pck").read_bytes() != orig_pck
+    ent = pckmod.read_pack(dst / "CoolMod.pck").by_name()["res://.godot/imported/relic.png-11111111111111111111111111111111.ctex"]
+    assert art.ctex_decode(pckmod.read_file(dst / "CoolMod.pck", ent)).getpixel((5, 5))[:3] == (255, 0, 0)
+    assert (ws_mod / "CoolMod.pck").read_bytes() == orig_pck, "Workshop pck must not change"
+    assert ok(c.post("/api/repair/workspaces/CoolMod/install-art"))["installed_to"] == str(dst)   # built since: allowed
     assert (dst / ".sts2edit-repair.txt").exists() and not list(dst.glob("*.sts2edit*.json"))
     fixed = metadata.load(dst / "CoolMod.dll")
     assert fixed and fixed.find_type("HitPatch")[0].methods[0].params[1] == ("int", "damage")

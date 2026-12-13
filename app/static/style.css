@@ -135,3 +135,16 @@ textarea.rcode { font-family: Consolas, "Cascadia Mono", monospace; font-size: 1
 .rai ol { margin: 4px 0 0 1.2em; padding: 0; }
 .rdis { border: 1px dashed var(--line); border-radius: 8px; padding: 6px 12px; margin: 8px 0; }
 .tag.bad { color: var(--danger); } .tag.ok { color: var(--ok); }
+/* module picker */
+button.pick { font-weight: 600; min-width: 180px; text-align: left; }
+.picksec { margin: 10px 0 16px; }
+.picksec h4 { margin: 6px 0; color: var(--accent); }
+.picklist li { padding: 6px 8px; }
+/* pictures in someone else's pck */
+.imggrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.imgcard { margin: 0; border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--panel2); font-size: 12px; }
+.imgcard.changed { border-color: var(--accent); }
+.imgcard img { width: 100%; height: 120px; object-fit: contain; background: repeating-conic-gradient(#2a2a2a 0 25%, #1e1e1e 0 50%) 0 0 / 16px 16px; border-radius: 4px; cursor: zoom-in; }
+.imgcard .noprev { height: 120px; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 4px; padding: 6px; }
+.imgcard figcaption strong { display: block; word-break: break-all; }
+.imgcard .small { font-size: 11px; }

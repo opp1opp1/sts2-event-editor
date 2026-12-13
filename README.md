@@ -11,7 +11,7 @@
 
 第一次打開後按上面的「AI 設定」填端點、金鑰、選模型（也可以照舊 `cp .env.example .env` 手動填）。
 
-開 http://127.0.0.1:8765 ：新增模組 → 拖圖片、寫文案 → 生成 → 在右邊預覽點選項走一遍 → 按「編譯並安裝到遊戲」→ 重新啟動遊戲。
+開 http://127.0.0.1:8765 ：左上角「選擇模組」會列出你做的模組和遊戲裡裝的模組。新增模組 → 拖圖片、寫文案 → 生成 → 在右邊預覽點選項走一遍 → 按「編譯並安裝到遊戲」→ 重新啟動遊戲。
 API 文件在 http://127.0.0.1:8765/docs 。
 
 `STS2_AI_BASE_URL=mock` 是離線示範模式，不需要金鑰，會回傳固定範本，方便先看流程。
@@ -116,6 +116,13 @@ curl -s -X POST $B/repair/triage -H 'Content-Type: application/json' -d '{"sympt
 curl -s -X POST $B/repair/mods/SomeMod/disable
 curl -s        $B/repair/disabled
 curl -s -X POST $B/repair/mods/SomeMod/enable
+# 打開別人的模組（沒有 dll 的只複製圖片）、照描述修改或修 BUG、換圖、只裝新圖
+curl -s -X POST $B/repair/workspaces -H 'Content-Type: application/json' -d '{"mod_id":"SomeMod","wait":true}'
+curl -s -X POST $B/repair/workspaces/SomeMod/ai-fix -H 'Content-Type: application/json' -d '{"mode":"modify","instructions":"痛擊護符太強，傷害減半"}'
+curl -s        $B/repair/workspaces/SomeMod/images
+curl -s -X POST $B/repair/workspaces/SomeMod/images/replace -F id=res://SomeMod/art/relic.png -F fit=cover -F file=@new.png
+curl -s -X POST $B/repair/workspaces/SomeMod/images/reset -H 'Content-Type: application/json' -d '{"id":"res://SomeMod/art/relic.png"}'
+curl -s -X POST $B/repair/workspaces/SomeMod/install-art
 ```
 
 `generate` 加 `"save": false` 可以只看結果不存檔。設定 `STS2_EDITOR_TOKEN` 後每個請求都要帶 `Authorization: Bearer <token>`。
@@ -150,9 +157,28 @@ curl -s -X POST $B/repair/mods/SomeMod/enable
 
 產生的檔案已經自帶需要的 `using`。「模組設定 → 額外的 C# using」只給你自己手寫的程式碼用。舊版編輯器寫的 `GlobalUsings.cs` 和 `ModEntry.cs` 下次匯出時會自動更新。
 
+## 選擇模組：自己的和遊戲裡裝的
+
+左上角的「選擇模組」是唯一的入口：
+
+- **我做的模組**：用這個編輯器建的或匯入的專案，打開就是事件編輯器。
+- **遊戲裡裝的模組**：創意工坊和 `mods` 資料夾裡的模組。第一次打開會先備份原檔、把 dll 反編譯成 C#（只有 `pck` 沒有 dll 的模組只複製圖片，不需要 .NET）。打開後可以：
+  - **照描述修改**：例如「痛擊護符太強，傷害減半」。編輯器會用描述裡的名字去 `pck` 裡的翻譯檔找出是哪張卡、哪個遺物，再對到程式檔（找不到時請 AI 從檔案大綱挑，最多送 6 個檔），請 AI 只回傳「找這段、換成那段」的修改，你勾選後才寫入。
+  - **修復 BUG**：下面「修復別人的模組」那套流程。
+  - **換圖**：列出 `pck` 裡的圖片，上傳新圖會縮放成原本的尺寸（填滿裁切／完整放進去／拉伸），再重新打包 `pck`。原本的 `pck` 不會改，新的寫在工作資料夾。
+  - **安裝**：改過程式就「編譯並安裝到遊戲」（新圖一起裝）；只換圖可以按「只裝新圖（不編譯）」。安裝方式和還原跟下面第 5、6 步一樣，創意工坊的原檔不會動。
+
+換圖的限制：
+
+- 加密的 `pck` 不支援（讀不到目錄會直接說）。
+- 用顯示卡壓縮格式（DXT、BPTC、ETC2 等）存的圖，有些無法預覽，但一樣可以換。
+- 新圖一律存成無損 PNG 格式的貼圖，檔案可能比原本大，畫質不會變差。有 mipmap 的圖會一起重做。
+- 卡片、遺物的文字在 `pck` 的翻譯檔裡，目前不會改；AI 修改數值時改的是程式。數值如果寫在翻譯檔或場景裡，AI 會在「沒處理的地方」說明。
+- 只在合成的 `pck` 和照 Godot 4.5 原始碼寫的測試上驗證過，還沒在真的遊戲裡看過換好的圖。
+
 ## 修復別人的模組
 
-遊戲改版後別人的模組壞掉，而你手上只有它的 `json`、`dll`、`pck` 時，用上面的「修復別人的模組」：
+遊戲改版後別人的模組壞掉，而你手上只有它的 `json`、`dll`、`pck` 時，從「選擇模組」打開它按「修復 BUG」。不知道是哪個模組壞掉時，按上面的「看遊戲 log」，或選擇模組裡的「看遊戲 log 找出來」：
 
 1. **看 log**：先開一次遊戲，讓模組出錯，關掉遊戲後讀 `godot.log`（自動找 `%APPDATA%\SlayTheSpire2\logs` 等位置，也可以直接貼上內容）。會按模組列出錯誤：Harmony 修補失敗、找不到方法／欄位等。錯誤算在呼叫堆疊裡最內層的那個模組。
    - **不知道該修哪個**：在「症狀」寫你在遊戲裡看到的問題（例如「打擊打不出去」「選角色後卡住」「沒有聲音」），按「依症狀排序」，跟症狀有關的錯誤會排到最前面，並標出符合的地方；按「請 AI 判斷是哪個模組」會再把錯誤摘要送給修復用模型，排出可能性和建議。
@@ -163,10 +189,10 @@ curl -s -X POST $B/repair/mods/SomeMod/enable
    - **暫時停用**：用來確認兇手——停用最上面那個，重開遊戲試，好了就是它。
      - 本機模組（`mods` 資料夾裡的，包括修正版）：把資料夾移到旁邊的 `mods_disabled_by_sts2edit`，不刪除，按「恢復」放回去。要先關掉遊戲。停用修正版時，遊戲會改用創意工坊那份。
      - 創意工坊模組：編輯器不動它的檔案，會告訴你在遊戲裡「設定 → 模組設定」取消勾選後重開遊戲，或在 Steam 的遊戲屬性 → 工作坊取消勾選。遊戲自己的停用設定存在哪裡、什麼格式還不確定，所以編輯器不去改它。
-2. **開始修復**：先把原檔備份到 `data/repair/<模組 id>/original/`，用 ilspycmd 把 dll 反編譯成 C#，再建一個對你目前的 `sts2.dll`、BaseLib 和它依賴的模組編譯的專案。
+2. **打開（反編譯）**：先把原檔備份到 `data/repair/<模組 id>/original/`，用 ilspycmd 把 dll 反編譯成 C#，再建一個對你目前的 `sts2.dll`、BaseLib 和它依賴的模組編譯的專案。
 3. **問題**：按「編譯檢查」列出編譯錯誤；另外對照遊戲的 dll，找出編譯器抓不到的地方（Harmony 修補的目標方法、參數名稱、`___欄位`，以及 `AccessTools`／`GetMethod` 用名字找的成員）；log 裡的錯誤會對到原始碼的行。
-4. **AI 修正**：會一起送出 log 指到的檔案，就算它沒有編譯錯誤，例如 Harmony 訊息裡點名的修補類別（`…HypnosisOverkillDamagePatch::TargetMethod()`）、堆疊上屬於這個模組的每個方法、模組自己印出警告的那個檔案。把錯誤、相關程式碼和遊戲裡對應型別的實際寫法送給「AI 設定」裡的修復用模型，它只回傳「找這段、換成那段」的修改。每一個修改都會先檢查套不套得上，顯示差異，你勾選後才寫入。也可以直接在編輯區手改，「復原上一步」可以退回。
-5. **編譯並安裝到遊戲**：只換掉 dll，`pck` 和 `json` 用原本的。
+4. **修復 BUG**：會一起送出 log 指到的檔案，就算它沒有編譯錯誤，例如 Harmony 訊息裡點名的修補類別（`…HypnosisOverkillDamagePatch::TargetMethod()`）、堆疊上屬於這個模組的每個方法、模組自己印出警告的那個檔案。把錯誤、相關程式碼和遊戲裡對應型別的實際寫法送給「AI 設定」裡的修復用模型，它只回傳「找這段、換成那段」的修改。每一個修改都會先檢查套不套得上，顯示差異，你勾選後才寫入。也可以直接在編輯區手改，「復原上一步」可以退回。
+5. **編譯並安裝到遊戲**：換掉 dll；換過圖的話也換掉 `pck`；`json` 用原本的。
    - 創意工坊的模組：裝成 `mods/<id>/` 的本機副本。遊戲遇到兩邊同 id 時會停用創意工坊那份，所以創意工坊的原檔完全不會改。
    - 本來就在 mods 資料夾的模組：先把原本的備份到 `data/repair/<id>/backups/`，再換掉。
    - 修正版資料夾裡有 `.sts2edit-repair.txt` 標記；作者之後更新了創意工坊的版本，列表會提醒你。
@@ -178,7 +204,7 @@ curl -s -X POST $B/repair/mods/SomeMod/enable
 
 - 推理模型（例如 DeepSeek 的推理版）可能把輸出額度全花在思考、回覆是空的。這時會自動把推理調低、再關掉重試；還是不行就在「AI 設定」把修復用模型換成不推理的模型。
 - 反編譯出來的程式偶爾會有編譯不過的寫法（反編譯器的問題，不是模組的）。已知的幾種會在反編譯後和每次編譯前自動改掉，例如 `(KeyValuePair<A, B>)(ref item)` 改成 `item`、編譯器保留的 `[Nullable]`／`[RefSafetyRules]` 屬性；其他的一樣會出現在編譯錯誤裡，可以請 AI 或手動修。
-- 只重新編譯 dll。如果壞的是 `pck` 裡的場景或資源，這個流程修不到。
+- 程式部分只重新編譯 dll。如果壞的是 `pck` 裡的場景或腳本，這個流程修不到；`pck` 裡只有圖片可以換。
 - 混淆過的模組反編譯出來很難讀，AI 也比較難修。
 - 沒有做直接改 IL 的修補，全部是「反編譯 → 改 C# → 重新編譯」。
 - 症狀比對是關鍵字規則（打擊／防禦／出牌／抽牌／能量／遺物／藥水／地圖／事件／商店／存檔／卡住／當機／聲音／畫面等），沒寫到的說法要靠 AI 判斷。影響程度是從錯誤訊息猜的，不是實際跑遊戲量出來的。
@@ -215,6 +241,7 @@ python3 tests/test_update.py # 檢查更新：zip 版、git 版、手改檔案�
 python3 tests/test_repair.py # 修復別人的模組：假遊戲改版 → log → 反編譯 → AI 修正 → 編譯安裝 → 還原
 python3 tests/test_settings.py # AI 設定頁：寫 .env 保留註解、立即生效、金鑰不回傳、擋其他網站、模型清單
 python3 tests/test_triage.py  # 該修哪個模組：症狀排序、影響程度、從真的 dll 讀 Harmony 修補追兇手、停用與恢復
+python3 tests/test_art.py     # 換圖和照描述修改：pck v2/v3 重新打包、貼圖編解碼、只有 pck 的模組、找出要改的程式檔
 ```
 
 都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。`test_repair.py` 會用真的 dotnet 和 ilspycmd 編譯一個假的 sts2.dll（v1、v2 兩版）和一個用 v1 編譯的模組；沒有這兩個工具時跳過完整流程那段。
@@ -222,6 +249,7 @@ python3 tests/test_triage.py  # 該修哪個模組：症狀排序、影響程度
 ## 還沒做的
 
 - 沒有在真的遊戲裡編譯、跑過（這台機器沒有遊戲和 .NET）。一鍵編譯的流程是用模擬的 dotnet／Godot 測的；第一次在你的電腦按下去，可能還要依錯誤調整（例如 Godot 匯出需要的設定、`UNVERIFIED` 的呼叫）。
+- 換圖產生的貼圖和 `pck` 只照 Godot 4.5 的原始碼和自己做的測試檔驗證過，沒有在真的遊戲裡載入過。
 - 「修復別人的模組」是用假的遊戲 dll 和自己寫的測試模組在 Linux、.NET 8 上測的，還沒對真的遊戲、真的 BaseLib、Windows 跑過。
 - 推理程度的參數和「AI 設定」的模型清單是照 OpenRouter 的文件和回應格式做的，用模擬的回應測過，沒有用真的金鑰跑過推理模型。
 - 移除／升級卡片的選擇介面、戰鬥事件、限定章節的寫法還沒有可靠範例。
