@@ -114,6 +114,30 @@ def _check(field: str, v: str) -> str:
     return v
 
 
+def _check_usable(values: dict[str, str]) -> None:
+    """Refuse models that can't answer chat/completions before they are saved:
+    ':batch' variants always, others when the cached /models list says so."""
+    img_api = values.get("STS2_IMAGE_API", settings.image_api)
+    img_base = (values.get("STS2_IMAGE_BASE_URL", "") or values.get("STS2_AI_BASE_URL", "")
+                or settings.image_base_url).rstrip("/")
+    ai_base = (values.get("STS2_AI_BASE_URL", "") or settings.ai_base_url).rstrip("/")
+    for var, label, base, what in (("STS2_AI_MODEL", "文字＋看圖模型", ai_base, "text"),
+                                   ("STS2_REPAIR_MODEL", "修復用模型", ai_base, "text"),
+                                   ("STS2_IMAGE_MODEL", "生圖模型", img_base, "image")):
+        mid = values.get(var, "")
+        if not mid:
+            continue
+        if mid.endswith(":batch"):
+            raise HTTPException(422, f"{label} {mid} 是批次專用的版本（要排隊、非同步回傳），不能用在即時對話；請改用 {aic.base_model(mid)}")
+        if what == "image" and img_api != "openrouter_chat":
+            continue  # /images endpoints aren't listed in /models
+        hit = _MODELS.get(base)
+        m = next((x for x in hit[1] if x["id"] == mid), None) if hit else None
+        reason = m and m.get("not_for_image" if what == "image" else "not_for_text")
+        if reason:
+            raise HTTPException(422, f"{label} {mid}：{reason}")
+
+
 @router.get("/ai")
 def get_ai() -> dict:
     """Current AI settings. Keys come back only as api_key_set / image_api_key_set."""
@@ -135,6 +159,7 @@ def put_ai(body: AISettings, request: Request) -> dict:
             values[var] = ""
         elif data.get(f):  # empty or null keeps the saved key
             values[var] = _check(f, data[f])
+    _check_usable(values)
     bad = [c for c in body.clear if c not in SECRETS]
     if bad:
         raise HTTPException(422, f"clear 只能放 {', '.join(SECRETS)}")
@@ -143,7 +168,6 @@ def put_ai(body: AISettings, request: Request) -> dict:
             envfile.update(values)
         except (OSError, ValueError) as e:
             raise HTTPException(500, f"寫入 .env 失敗：{e}") from None
-        _MODELS.clear()
     res = current()
     res["saved"] = sorted(k for k in list(FIELDS) + list(SECRETS) if (FIELDS.get(k) or SECRETS.get(k)) in values)
     return res
@@ -162,6 +186,15 @@ def _per_million(x) -> Optional[float]:
         return None
 
 
+def unusable(mid: str, out_flag, what: str) -> Optional[str]:
+    if mid.endswith(":batch"):
+        return f"批次專用版本，不能即時對話；請改用 {aic.base_model(mid)}"
+    if out_flag is False:
+        return "這個模型不會輸出文字（例如只做嵌入或只出圖），不能用在這裡" if what == "text" \
+            else "這個模型不會輸出圖片，不能用來生圖"
+    return None
+
+
 def parse_models(data) -> list[dict]:
     """OpenRouter's /models has modalities, supported parameters and prices;
     other endpoints usually give only ids (those flags are then None = unknown)."""
@@ -174,13 +207,21 @@ def parse_models(data) -> list[dict]:
         ins, outs = arch.get("input_modalities"), arch.get("output_modalities")
         params = m.get("supported_parameters")
         price = m.get("pricing") or {}
+        mid = str(m["id"])
+        text_out = ("text" in outs) if isinstance(outs, list) else None
+        image_out = ("image" in outs) if isinstance(outs, list) else None
+        batch = mid.endswith(":batch")
         out.append({
-            "id": str(m["id"]),
+            "id": mid,
             "name": str(m.get("name") or m["id"]),
             "context": m.get("context_length"),
             "image_in": ("image" in ins) if isinstance(ins, list) else None,
-            "image_out": ("image" in outs) if isinstance(outs, list) else None,
-            "text_out": ("text" in outs) if isinstance(outs, list) else None,
+            "image_out": image_out,
+            "text_out": text_out,
+            "batch": batch,
+            # why it can't be picked for a field (None = usable); chat/completions only
+            "not_for_text": unusable(mid, text_out, "text"),
+            "not_for_image": unusable(mid, image_out, "image"),
             "reasoning": ("reasoning" in params or "include_reasoning" in params) if isinstance(params, list) else None,
             "price_in": _per_million(price.get("prompt")),
             "price_out": _per_million(price.get("completion")),
@@ -212,22 +253,30 @@ async def fetch_models(base_url: str, key: str, refresh: bool = False) -> list[d
 
 
 @router.get("/models")
-async def list_models(target: str = "ai", q: str = "", kind: str = "", refresh: bool = False) -> dict:
+async def list_models(target: str = "ai", q: str = "", kind: str = "", refresh: bool = False,
+                      include_unusable: bool = False) -> dict:
     """Models the endpoint offers. target=ai uses the text endpoint, target=image
     the image endpoint. q filters by id or name; kind = vision | image | reasoning |
-    no_reasoning narrows the list (models with unknown flags are kept)."""
+    no_reasoning narrows the list (models with unknown flags are kept). Models that
+    can't work through chat/completions for that target (':batch' variants,
+    embedding-only, no image output for target=image) are left out unless
+    include_unusable=true; `hidden` counts them."""
     if target == "image":
         base, key = settings.image_base_url, settings.image_api_key
     else:
         base, key = settings.ai_base_url, settings.ai_api_key
     models = await fetch_models(base, key, refresh)
+    why = "not_for_image" if target == "image" else "not_for_text"
+    hidden = sum(1 for m in models if m.get(why))
+    if not include_unusable:
+        models = [m for m in models if not m.get(why)]
     words = q.lower().split()
     flag = {"vision": ("image_in", True), "image": ("image_out", True),
             "reasoning": ("reasoning", True), "no_reasoning": ("reasoning", False)}.get(kind)
     sel = [m for m in models
            if all(w in (m["id"] + " " + m["name"]).lower() for w in words)
            and (not flag or m[flag[0]] in (flag[1], None))]
-    return {"base_url": base, "total": len(models), "count": len(sel), "models": sel}
+    return {"base_url": base, "total": len(models), "count": len(sel), "hidden": hidden, "models": sel}
 
 
 class TestReq(BaseModel):

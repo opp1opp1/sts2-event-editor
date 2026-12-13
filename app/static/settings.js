@@ -33,9 +33,14 @@ function renderAISettings() {
     type: "password", name, autocomplete: "new-password",
     placeholder: set ? "已設定（不會顯示）；要換才填" : (fallback || "尚未設定"),
   });
-  const modelRow = (name, value, target, kind, placeholder) => h("div", { class: "row aisrow" },
-    h("input", { name, value, placeholder, spellcheck: "false" }),
-    h("button", { type: "button", onclick: () => openPicker(name, target, kind) }, "從清單選"));
+  const modelRow = (name, value, target, kind, placeholder) => {
+    const warn = h("small", { class: "aiswarn" });
+    const check = (v) => { warn.textContent = /:batch$/.test(v.trim()) ? `「:batch」是批次專用版本，不能即時對話，請改用 ${v.trim().replace(/:batch$/, "")}` : ""; };
+    const input = h("input", { name, value, placeholder, spellcheck: "false", oninput: (e) => check(e.target.value) });
+    check(value || "");
+    return h("div", {}, h("div", { class: "row aisrow" }, input,
+      h("button", { type: "button", onclick: () => openPicker(name, target, kind) }, "從清單選")), warn);
+  };
 
   const form = h("form", { id: "aiForm", onsubmit: (e) => { e.preventDefault(); saveAISettings(); } },
     h("fieldset", {}, h("legend", {}, "連線"),
@@ -126,7 +131,7 @@ async function loadModels(refresh) {
   renderPicker();
   try {
     const r = await api(`/api/settings/models?target=${p.target}&refresh=${refresh}`);
-    p.models = r.models; p.base = r.base_url;
+    p.models = r.models; p.base = r.base_url; p.hidden = r.hidden || 0;
   } catch (e) { p.err = e.message; }
   if (AIS.pick === p) renderPicker();
 }
@@ -167,7 +172,8 @@ function drawList() {
     && (!flag || m[flag[0]] === flag[1] || m[flag[0]] === null));
   const shown = sel.slice(0, 150);
   el.append(h("p", { class: "muted" }, `${p.base}：共 ${p.models.length} 個，符合 ${sel.length} 個` +
-    (sel.length > shown.length ? `，先列 ${shown.length} 個，打字縮小範圍` : "") + "。價格是每百萬 token 的輸入 / 輸出美元。"));
+    (sel.length > shown.length ? `，先列 ${shown.length} 個，打字縮小範圍` : "") + "。價格是每百萬 token 的輸入 / 輸出美元。" +
+    (p.hidden ? `已隱藏 ${p.hidden} 個不能用在這裡的模型（批次專用的 :batch 版本、只做嵌入或不會${p.target === "image" ? "出圖" : "輸出文字"}的）。` : "")));
   el.append(h("table", { class: "rtable aistable" },
     h("tr", {}, h("th", {}, "模型"), h("th", {}, "能力"), h("th", {}, "價格"), h("th", {}, "")),
     shown.map((m) => h("tr", {},
@@ -181,6 +187,7 @@ function drawList() {
 function choose(id) {
   const f = $("#aiForm");
   f.elements[AIS.pick.field].value = id;
+  f.elements[AIS.pick.field].dispatchEvent(new Event("input"));
   AIS.pick = null;
   $("#aisPicker").innerHTML = "";
   aisStatus(h("p", {}, `已填入 ${id}，按「儲存」才會套用。`));

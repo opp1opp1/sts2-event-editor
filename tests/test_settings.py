@@ -99,6 +99,12 @@ OPENROUTER = {"data": [
     {"id": "deepseek/deepseek-r1", "name": "DeepSeek: R1", "context_length": 163840,
      "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
      "supported_parameters": ["reasoning", "include_reasoning", "max_tokens"], "pricing": {"prompt": "0", "completion": "0"}},
+    {"id": "anthropic/claude-haiku-5.5:batch", "name": "Anthropic: Claude Haiku 5.5 (batch)", "context_length": 200000,
+     "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+     "supported_parameters": ["max_tokens"], "pricing": {"prompt": "0.0000005", "completion": "0.0000025"}},
+    {"id": "openai/text-embedding-3-small", "name": "Embedding", "context_length": 8192,
+     "architecture": {"input_modalities": ["text"], "output_modalities": ["embeddings"]},
+     "supported_parameters": [], "pricing": {"prompt": "0.00000002", "completion": "0"}},
     {"id": "google/gemini-2.5-flash-image", "name": "Google: Nano Banana", "context_length": 32768,
      "architecture": {"input_modalities": ["image", "text"], "output_modalities": ["image", "text"]},
      "supported_parameters": ["max_tokens"], "pricing": {"prompt": "0.0000003", "completion": "0.0000025"}},
@@ -117,14 +123,29 @@ def test_models():
     try:
         LOCAL.put("/api/settings/ai", json={"base_url": "https://openrouter.ai/api/v1"})
         d = LOCAL.get("/api/settings/models").json()
-        assert d["total"] == 3 and calls == ["https://openrouter.ai/api/v1/models"], (d, calls)
+        assert d["total"] == 3 and d["hidden"] == 2 and calls == ["https://openrouter.ai/api/v1/models"], (d, calls)
+        assert "anthropic/claude-haiku-5.5:batch" not in str(d["models"])
+        allm = LOCAL.get("/api/settings/models?include_unusable=true").json()["models"]
+        b = next(x for x in allm if x["id"].endswith(":batch"))
+        assert b["batch"] and "anthropic/claude-haiku-5.5" in b["not_for_text"], b
+        img = LOCAL.get("/api/settings/models?target=image").json()
+        assert [x["id"] for x in img["models"]] == ["google/gemini-2.5-flash-image"] and img["hidden"] == 4, img
+        # refused before saving, with the model to use instead
+        r = LOCAL.put("/api/settings/ai", json={"repair_model": "anthropic/claude-haiku-5.5:batch"})
+        assert r.status_code == 422 and "anthropic/claude-haiku-5.5" in r.json()["detail"] and "批次" in r.json()["detail"], r.text
+        r = LOCAL.put("/api/settings/ai", json={"model": "openai/text-embedding-3-small"})
+        assert r.status_code == 422 and "不會輸出文字" in r.json()["detail"], r.text
+        r = LOCAL.put("/api/settings/ai", json={"image_api": "openrouter_chat", "image_model": "openai/gpt-4.1-mini"})
+        assert r.status_code == 422 and "不會輸出圖片" in r.json()["detail"], r.text
+        assert LOCAL.put("/api/settings/ai", json={"image_api": "openrouter_chat", "image_model": "google/gemini-2.5-flash-image"}).status_code == 200
+        assert settings.repair_model != "anthropic/claude-haiku-5.5:batch"
         m = {x["id"]: x for x in d["models"]}
         assert m["openai/gpt-4.1-mini"]["image_in"] and not m["openai/gpt-4.1-mini"]["reasoning"]
         assert m["openai/gpt-4.1-mini"]["price_in"] == 0.4 and m["openai/gpt-4.1-mini"]["price_out"] == 1.6
         assert m["deepseek/deepseek-r1"]["reasoning"] and m["google/gemini-2.5-flash-image"]["image_out"]
         assert [x["id"] for x in LOCAL.get("/api/settings/models?kind=image").json()["models"]] == ["google/gemini-2.5-flash-image"]
         assert [x["id"] for x in LOCAL.get("/api/settings/models?kind=no_reasoning&q=gpt").json()["models"]] == ["openai/gpt-4.1-mini"]
-        assert len(calls) == 1  # cached
+        assert len(calls) == 1  # cached across saves
         LOCAL.get("/api/settings/models?refresh=true")
         assert len(calls) == 2
         # endpoint that only lists ids: flags unknown, still selectable
@@ -134,9 +155,26 @@ def test_models():
     print("ok test_models")
 
 
+def test_error_text():
+    import asyncio
+    from app.ai import client as aic
+    t = aic.explain_http(404, '{"error":{"message":"anthropic/claude-haiku-5.5:batch cannot be used with the chat/completions endpoint (adapter AnthropicBatchAdapter).","code":404}}',
+                         "anthropic/claude-haiku-5.5:batch")
+    assert t.startswith("anthropic/claude-haiku-5.5:batch 是批次專用") and "改選 anthropic/claude-haiku-5.5" in t and "HTTP 404" in t, t
+    assert "金鑰" in aic.explain_http(401, "no auth", "m") and "額度" in aic.explain_http(402, "", "m")
+    assert "不支援圖片輸入" in aic.explain_http(404, "No endpoints found that support image input", "x/y")
+    try:
+        asyncio.run(aic.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, model="a/b:batch"))
+        raise AssertionError("batch model was sent")
+    except aic.AIError as e:
+        assert "改選 a/b" in str(e) and "HTTP" not in str(e), e
+    print("ok test_error_text")
+
+
 if __name__ == "__main__":
     test_envfile()
     test_put_get()
     test_guard_and_validation()
     test_models()
+    test_error_text()
     print("ALL OK")

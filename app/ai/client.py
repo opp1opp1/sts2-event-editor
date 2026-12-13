@@ -68,6 +68,37 @@ def _content(data: dict) -> tuple[str, str]:
     return content or "", str(ch.get("finish_reason") or "")
 
 
+def base_model(model: str) -> str:
+    """OpenRouter variant suffixes: ':batch' is for the asynchronous batch API only."""
+    return re.sub(r":batch$", "", model or "")
+
+
+def explain_http(status: int, text: str, model: str) -> str:
+    """Turn an endpoint error into what to do about it, followed by the raw reply."""
+    t = (text or "").lower()
+    if (model or "").endswith(":batch") or "cannot be used with the chat/completions endpoint" in t:
+        why = (f"{model} 是批次專用的版本（要排隊、非同步回傳），不能用在即時對話；"
+               f"請在 AI 設定改選 {base_model(model) or '不帶 :batch 的同名模型'}")
+    elif "no endpoints found" in t and "image" in t:
+        why = f"{model} 不支援圖片輸入；生成時有附圖就要選標著「看圖」的模型"
+    elif "no endpoints found" in t and ("data policy" in t or "privacy" in t):
+        why = "OpenRouter 帳號的隱私設定擋掉了這個模型的所有供應商，要到 OpenRouter 的隱私設定開放，或換模型"
+    elif "no endpoints found" in t or "not a valid model" in t or "model not found" in t or status == 404:
+        why = f"端點找不到 {model}，可能名稱打錯、模型已下架，或它不支援這種請求；請在 AI 設定從清單重新選"
+    elif status == 401:
+        why = "金鑰不對或已失效，請在 AI 設定重新填 API 金鑰"
+    elif status == 402:
+        why = "帳號額度不足，要先儲值，或換免費模型"
+    elif status == 429:
+        why = "請求太頻繁或模型暫時滿載，等一下再試，或換模型"
+    elif status >= 500:
+        why = "AI 服務那邊出錯，通常等一下再試就好"
+    else:
+        why = ""
+    raw = f"AI 端點回應 HTTP {status}：{_preview(text, 500)}"
+    return f"{why}。（{raw}）" if why else raw
+
+
 def reasoning_fields(level: str, base_url: str) -> dict:
     """Request fields that set how hard a reasoning model thinks. "default" sends
     nothing. OpenRouter takes {"reasoning": {...}}, OpenAI takes reasoning_effort;
@@ -96,6 +127,8 @@ async def chat_json(messages: list[dict], schema: dict, schema_name: str = "resu
     model = model or settings.ai_model
     if not model:
         raise AIError("尚未設定 STS2_AI_MODEL（例如在 .env 設定 OpenRouter 上支援看圖的模型）")
+    if model.endswith(":batch"):
+        raise AIError(explain_http(404, "", model).split("。（")[0])
     url = f"{settings.ai_base_url}/chat/completions"
     level = reasoning if reasoning is not None else settings.ai_reasoning
     use_reasoning = True       # turned off if the endpoint rejects the field
@@ -139,7 +172,7 @@ async def chat_json(messages: list[dict], schema: dict, schema_name: str = "resu
                 fi += 1
                 continue  # endpoint doesn't support this response_format
             if resp.status_code >= 400:
-                raise AIError(f"AI 端點回應 HTTP {resp.status_code}：{_preview(resp.text, 500)}")
+                raise AIError(explain_http(resp.status_code, resp.text, model))
             try:
                 data = resp.json()
             except ValueError:
@@ -190,7 +223,7 @@ async def generate_image(prompt: str, size: str = "1024x1024") -> bytes | None:
                               json={"model": settings.image_model, "prompt": prompt, "size": size,
                                     "n": 1, "response_format": "b64_json"})
             if r.status_code >= 400:
-                raise AIError(f"圖片生成失敗 {r.status_code}：{r.text[:300]}")
+                raise AIError("圖片生成失敗：" + explain_http(r.status_code, r.text, settings.image_model))
             d = r.json()["data"][0]
             if d.get("b64_json"):
                 return base64.b64decode(d["b64_json"])
@@ -208,7 +241,7 @@ async def generate_image(prompt: str, size: str = "1024x1024") -> bytes | None:
                 if r.status_code < 400:
                     break
             if r.status_code >= 400:
-                raise AIError(f"圖片生成失敗 {r.status_code}：{r.text[:300]}")
+                raise AIError("圖片生成失敗：" + explain_http(r.status_code, r.text, settings.image_model))
             msg = r.json()["choices"][0]["message"]
             urls = [(im.get("image_url") or {}).get("url", "") for im in msg.get("images") or []]
             if isinstance(msg.get("content"), list):
