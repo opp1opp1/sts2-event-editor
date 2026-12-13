@@ -1,0 +1,23 @@
+# secrets: API keys live in .env or environment variables, never in git
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets*.json
+
+# local data: projects, uploads, builds, saved paths
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# editors / OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

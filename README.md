@@ -1,0 +1,154 @@
+# 殺戮尖塔2 事件編輯器（StS2 Event Editor）
+
+給圖片和文案，AI 產生《殺戮尖塔2》的事件（選項、新卡片、新遺物），輸出成可以編譯的 BaseLib 模組專案。
+可以匯入現有模組 A，在裡面新增事件 B，或修改事件 A。GUI 和 GUI 背後的 REST API 是同一套，所以 AI 代理也能直接呼叫。
+
+## 快速試用
+
+```bash
+cp .env.example .env        # 填入端點、金鑰、模型；或先設 STS2_AI_BASE_URL=mock
+./run.sh                    # Windows：.\run.ps1
+```
+
+開 http://127.0.0.1:8765 ：新增模組 → 拖圖片、寫文案 → 生成 → 在右邊預覽點選項走一遍 → 按「編譯並安裝到遊戲」→ 重新啟動遊戲。
+API 文件在 http://127.0.0.1:8765/docs 。
+
+`STS2_AI_BASE_URL=mock` 是離線示範模式，不需要金鑰，會回傳固定範本，方便先看流程。
+
+## 模組格式（2026-12-11 查到的）
+
+| 項目 | 狀態 | 內容 |
+|---|---|---|
+| 引擎與模組形式 | 已確認 | Godot 4.5.1 .NET（C#, net9.0）。模組是 `Slay the Spire 2/mods/<Id>/` 裡的 `<Id>.json` + `<Id>.dll` + `<Id>.pck` |
+| 清單欄位 | 已確認 | `id, name, author, description, version, has_pck, has_dll, dependencies, affects_gameplay`；`dependencies` 是 `[{"id": "BaseLib", "min_version": "0.0.0"}]` 這種物件清單（遊戲的 `ModDependency`） |
+| C# 命名空間 | 已確認（2026-12-13） | 從 BaseLib 3.4.9 的 DLL 和反編譯的遊戲原始碼查出，見 `app/writers/baselib.py` 的 `FILE_USINGS`。每個產生的 .cs 檔開頭自帶 using；遊戲裡的遺物、卡片、能力用完整名稱（`global::MegaCrit.Sts2.Core.Models.Relics.X`） |
+| 創意工坊模組 | 已確認 | 遊戲的 ModManager 會載入 mods 資料夾和 Steam 創意工坊訂閱的模組；同一個 id 兩邊都有時，停用創意工坊那份 |
+| 內容 API | 已確認 | BaseLib（NuGet `Alchyr.Sts2.BaseLib`）的 `CustomEventModel`、`CustomCardModel`、`CustomRelicModel`、`[Pool(typeof(...))]` |
+| ID 規則 | 已確認 | 命名空間第一段大寫 + `-` + 類別名蛇形，例如 `Test.Scripts.TestCard` → `TEST-TEST_CARD` |
+| 在地化 | 已確認 | `<modId>/localization/<lang>/events.json` 等，平面鍵值。事件：`ID.title`、`ID.pages.P.description`、`ID.pages.P.options.O.title/.description`；卡片 `.title/.description`；遺物 `.title/.description/.flavor` |
+| 事件寫法 | 已確認 | `GenerateInitialOptions()` 回傳 `Option(方法)`，選項 ID＝方法名轉蛇形；`SetEventState(PageDescription("P"), [...])` 換頁；`SetEventFinished(...)` 結束；事件圖 `CustomInitialPortraitPath` |
+| 圖片尺寸 | 部分確認 | 遺物小圖／外框 85×85、大圖 256×256；卡圖 500×380 的倍數；事件圖尺寸沒查到 |
+| 遊戲指令 | 大多已確認（2026-12-13） | 回血、最大生命、施加能力（`PowerCmd.Apply<T>(choiceContext, 目標, 數量, 施加者, 來源卡)`）、格擋、能量、抽牌、卡片／藥水獎勵、戰鬥開始與取得遺物的掛鉤，都對過遊戲原始碼。還沒確認：把非詛咒卡加進牌組、移除／升級卡片（目前只留 TODO） |
+| 繁中語言代碼 | 未確認 | 簡中是 `zhs`，繁中預設用 `zht` |
+
+產生的 C# 裡，未確認的呼叫都標了 `// UNVERIFIED API`。這些呼叫集中在 `app/writers/baselib.py` 最上面的幾張表，第一次編譯若有錯，改那裡一次、重新匯出，所有事件就一起修好。
+
+主要來源：BaseLib wiki（alchyr.github.io/BaseLib-Wiki）、tutorials.sts2modding.com 的 BaseLib 卡片／遺物／事件教學、GitHub jiegec/STS2FirstMod、Alchyr/ModTemplate-StS2 wiki、RitsuLib 指南。
+
+## 架構
+
+```
+GUI (app/static)  ─┐
+AI 代理 / 腳本    ─┴─ REST API (FastAPI, app/main.py)
+                         │
+        ┌────────────────┼──────────────────────┐
+   專案模型 (models.py)  AI 生成 (ai/)          匯入 (importers/)
+   = 唯一資料來源         OpenAI 相容端點          自家匯出／C# 原始碼／已編譯 pck
+        │                 結構化 JSON + 看圖
+   寫入器 (writers/)  ← 可替換：目前是 baselib，格式變了就加一個新的
+        │
+   可編譯的模組專案（csproj、C#、在地化 JSON、圖片、build.ps1）→ 一鍵編譯安裝（dotnet + Godot）
+```
+
+- **資料模型**：事件 → 頁面 → 選項 → 效果（獲得／失去金幣、失去／回復生命、最大生命、取得遺物、加卡、加詛咒、卡片獎勵、藥水獎勵、移除／升級卡片、自訂 C#）→ 之後前往哪一頁或結束。卡片和遺物也是資料（費用、類型、傷害、格擋、抽牌、能量、能力、升級、觸發時機）。
+- **AI 流程**：系統提示說明事件結構、效果清單、數值平衡和語言，圖片以 data URL 送給看圖模型，要求回傳符合 JSON Schema 的結果。端點不支援 `json_schema` 會自動退到 `json_object`，再退到純文字擷取 JSON；格式不對會帶錯誤訊息重問一次。模型寫的 C# 一律丟掉。
+- **圖片**：AI 為事件圖、每張新卡、每個新遺物指定要用第幾張圖、裁哪一塊；匯出時自動做成卡圖 1000×760、遺物 256／85／外框。若設定了 `STS2_IMAGE_API`，新卡和新遺物改用生圖模型畫。
+- **金鑰**：只從環境變數或你自己建的 `.env` 讀，API 也不會回傳金鑰。
+
+## 匯入既有模組 A
+
+| 你給的是 | 結果 |
+|---|---|
+| 這個編輯器匯出的資料夾或 zip | 完整還原（靠 `sts2edit/project.json`） |
+| BaseLib C# 原始碼專案 | 找出事件／卡片／遺物，文字可改，原有程式碼原樣保留；新增的事件 B 一起輸出。想用編輯器改事件 A 的效果，按「改由編輯器管理」（原本的自訂程式碼會被取代） |
+| 只有已編譯的 json + dll + pck | 從 pck 讀出文字（實驗功能，還沒拿真的 StS2 模組測過），建立依賴 A 的「附加模組」：事件 B 放這裡，事件 A 的文字修改以在地化覆寫輸出。效果無法修改，因為程式碼在 dll 裡 |
+
+## API 範例（給 AI 代理）
+
+```bash
+B=http://127.0.0.1:8765/api
+# 建模組
+curl -s -X POST $B/projects -H 'Content-Type: application/json' \
+  -d '{"manifest":{"id":"BoshEvents","name":"Bosh Events"},"languages":["eng","zht"]}'
+# 上傳圖片（也可用 /assets/base64 傳 data URL）
+curl -s -X POST $B/projects/BoshEvents/assets -F files=@shrine.png
+# 生成新事件
+curl -s -X POST $B/projects/BoshEvents/generate -H 'Content-Type: application/json' \
+  -d '{"text":"一座會說話的神龕，獻血換力量","images":["upload_xxxx.png"]}'
+# 修改既有事件
+curl -s -X POST $B/projects/BoshEvents/generate -H 'Content-Type: application/json' \
+  -d '{"event_id":"WhisperingShrine","text":"代價改成詛咒，獎勵多一個選項"}'
+# 直接改資料、看產生的 C#、檢查、匯出
+curl -s -X PUT  $B/projects/BoshEvents/events/WhisperingShrine -H 'Content-Type: application/json' -d @event.json
+curl -s        $B/projects/BoshEvents/events/WhisperingShrine/code
+curl -s        $B/projects/BoshEvents/validate
+curl -s -X POST $B/projects/BoshEvents/export -o BoshEvents.zip
+# 匯入模組 A
+curl -s -X POST $B/projects/import -F file=@ModA.zip
+# 重新生成圖片：有生圖 API 就用提示詞重畫，否則從上傳圖片裁切；舊圖保留，用 mode=asset 復原
+curl -s        $B/projects/BoshEvents/uploads
+curl -s -X POST $B/projects/BoshEvents/cards/ShrineShard/art -H 'Content-Type: application/json' \
+  -d '{"mode":"generate","prompt":"a glowing shard of bone, dark shrine"}'
+curl -s -X POST $B/projects/BoshEvents/relics/HummingGem/art -H 'Content-Type: application/json' \
+  -d '{"mode":"crop","image":"upload_xxxx.png","crop":[0.2,0.1,0.6,0.5]}'
+# 一鍵編譯並安裝（wait=true 會等到結束，回傳錯誤清單和可貼回來的 report_text）
+curl -s        $B/build/environment
+curl -s -X POST $B/projects/BoshEvents/build -H 'Content-Type: application/json' -d '{"wait":true}'
+# 或不等：拿 id 後輪詢 GET $B/build/jobs/<id>?since=<next>
+```
+
+`generate` 加 `"save": false` 可以只看結果不存檔。設定 `STS2_EDITOR_TOKEN` 後每個請求都要帶 `Authorization: Bearer <token>`。
+
+## 編譯並安裝到遊戲（一鍵）
+
+按上方「編譯並安裝到遊戲」，編輯器會依序做：
+
+1. 產生模組原始碼到 `data/builds/<模組>/`，並自動寫好 `local.props`。
+2. 找 BaseLib：先找遊戲的 mods 資料夾，再找每個 Steam 遊戲庫的 `steamapps/workshop/content/2868840/`（創意工坊）。兩邊都沒有只會顯示一行說明，模組照樣編譯。
+3. `dotnet build -c Release`（訊息固定英文，方便查錯）。
+4. Godot `--headless --import`，再 `--export-pack "Windows Desktop"` 打包 pck。
+5. 把 `<id>.json`、`<id>.dll`、`<id>.pck` 複製到 `<遊戲>/mods/<id>/`。
+
+輸出會即時顯示。失敗時列出每個錯誤的檔案、行號、那一行程式碼，標出是不是 `UNVERIFIED` 的遊戲 API，點一下可以跳到那個事件或卡片；「複製錯誤報告」貼給 Claude 就能修產生器。
+如果是找不到 sts2.dll、0Harmony.dll 或 BaseLib 套件（MSB3245、NU1101 等，或 `MegaCrit`／`BaseLib` 命名空間整個不存在），結果最上面會寫「參考問題（不是程式碼的錯）」並說要檢查哪個路徑；報告裡標 `[REFERENCE]`。
+遊戲正在執行時 dll 會被鎖住，安裝那步會請你先關遊戲。
+
+路徑都是自動找的：
+
+| 項目 | 怎麼找 |
+|---|---|
+| 殺戮尖塔2 | Steam 登錄檔 → `libraryfolders.vdf` 裡每個遊戲庫 → `appmanifest_2868840.acf`；再掃各磁碟常見的 SteamLibrary |
+| sts2.dll | 遊戲資料夾裡的 `data_sts2_windows_x86_64`（macOS／Linux 也支援） |
+| .NET SDK | PATH、`DOTNET_ROOT`、`C:\Program Files\dotnet`；要 9 以上 |
+| Godot .NET | PATH、`GODOT` 環境變數，再掃桌面、下載、文件、Program Files、scoop 等處的 `Godot*mono*.exe`（優先 `_console.exe`、4.5.1）；會執行 `--version` 確認是 .NET 版 |
+
+找不到或找錯時，按「路徑設定」，用「瀏覽…」選一次（或貼路徑），會存在 `data/build_settings.json`，之後都記得。也可以在 `.env` 設 `STS2_GAME_DIR`、`STS2_DOTNET`、`STS2_GODOT`。優先順序：路徑設定 > 環境變數 > 自動偵測。
+編輯器是直接呼叫 dotnet 和 Godot，不會執行任何 .ps1，所以不需要 Unblock-File。
+
+不用編輯器也能編：匯出的 zip 裡的 `build.ps1` 會自己從 Steam 找遊戲、寫 `local.props`、編譯、打包、安裝（`-GameDir`、`-Godot` 可指定）。所有給 Windows 的 .ps1 都只用 ASCII，Windows PowerShell 5.1 不會讀壞。
+
+產生的檔案已經自帶需要的 `using`。「模組設定 → 額外的 C# using」只給你自己手寫的程式碼用。舊版編輯器寫的 `GlobalUsings.cs` 和 `ModEntry.cs` 下次匯出時會自動更新。
+
+## 重新生成圖片
+
+事件圖、卡圖、遺物圖旁邊都有「重新生成」：
+
+- 有設定生圖 API（`.env` 的 `STS2_IMAGE_API`、`STS2_IMAGE_MODEL`）：可以先改提示詞，再按「重新生成」。
+- 沒設定：從專案上傳過的圖片（或新上傳一張）選一張，在圖上拖曳選範圍。卡圖固定 1000:760、遺物固定 1:1，事件圖不限。
+- 每次都存成新檔，舊圖保留，「復原上一張」可以換回來。
+
+## 測試
+
+```bash
+python3 tests/test_flow.py   # 建立→生成→手改→匯出→再匯入→AI 修改→新增事件 B→當成外來原始碼匯入
+python3 tests/test_pck.py    # 已編譯模組（pck v2/v3）匯入
+python3 tests/test_build.py  # 模擬 Steam、dotnet、Godot：偵測、一鍵編譯安裝、錯誤解析、取消；重新生成圖片
+```
+
+都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。
+
+## 還沒做的
+
+- 沒有在真的遊戲裡編譯、跑過（這台機器沒有遊戲和 .NET）。一鍵編譯的流程是用模擬的 dotnet／Godot 測的；第一次在你的電腦按下去，可能還要依錯誤調整（例如 Godot 匯出需要的設定、`UNVERIFIED` 的呼叫）。
+- 移除／升級卡片的選擇介面、戰鬥事件、限定章節的寫法還沒有可靠範例。
+- 選項的條件（例如金幣不足不能選）尚未支援。

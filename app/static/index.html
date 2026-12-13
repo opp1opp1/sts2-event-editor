@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>殺戮尖塔2 事件編輯器</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <strong class="brand">殺戮尖塔2 事件編輯器</strong>
+  <select id="projectSelect" title="專案"></select>
+  <button id="btnNew">新增模組</button>
+  <button id="btnImport">匯入模組</button>
+  <button id="btnSettings">模組設定</button>
+  <button id="btnExport" title="下載模組原始碼 zip（自己編譯用）">匯出原始碼</button>
+  <button id="btnBuild" class="primary" title="編譯、打包並複製到遊戲的 mods 資料夾">編譯並安裝到遊戲</button>
+  <button id="btnPaths" title="遊戲、dotnet、Godot 的位置">路徑設定</button>
+  <span class="grow"></span>
+  <span id="aiBadge" class="badge"></span>
+  <a href="/docs" target="_blank" class="muted">API 文件</a>
+</header>
+
+<div id="app">
+  <aside>
+    <section>
+      <h3>事件 <button class="small" data-add="event">＋</button></h3>
+      <ul id="listEvent"></ul>
+    </section>
+    <section>
+      <h3>卡片 <button class="small" data-add="card">＋</button></h3>
+      <ul id="listCard"></ul>
+    </section>
+    <section>
+      <h3>遺物 <button class="small" data-add="relic">＋</button></h3>
+      <ul id="listRelic"></ul>
+    </section>
+    <section>
+      <h3>檢查結果</h3>
+      <ul id="issues" class="issues"></ul>
+    </section>
+  </aside>
+
+  <main>
+    <section class="panel" id="aiPanel">
+      <h2>AI 生成</h2>
+      <div class="row">
+        <label><input type="radio" name="aiMode" value="create" checked> 新增事件</label>
+        <label><input type="radio" name="aiMode" value="modify"> 修改目前選取的事件</label>
+      </div>
+      <textarea id="aiText" rows="4" placeholder="輸入文案：故事、氣氛、想要的獎勵或代價……修改模式下就寫要怎麼改"></textarea>
+      <div id="drop" class="drop">把圖片拖到這裡，或 <label class="link">選擇檔案<input type="file" id="aiFiles" accept="image/*" multiple hidden></label></div>
+      <div id="aiThumbs" class="thumbs"></div>
+      <div class="row">
+        <button id="btnGenerate" class="primary">生成</button>
+        <span id="aiStatus" class="muted"></span>
+      </div>
+      <div id="aiResult"></div>
+    </section>
+
+    <section class="panel" id="editor">
+      <p class="muted">從左邊選一個事件、卡片或遺物來編輯，或用上面的 AI 生成。</p>
+    </section>
+  </main>
+</div>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm"></form>
+</dialog>
+
+<dialog id="buildDlg" class="wide">
+  <div id="buildBox"></div>
+</dialog>
+
+<dialog id="artDlg" class="wide">
+  <div id="artBox"></div>
+</dialog>
+
+<script src="/static/app.js"></script>
+<script src="/static/build.js"></script>
+</body>
+</html>
