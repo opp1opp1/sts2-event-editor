@@ -36,7 +36,7 @@ function drawPicker(projects) {
       h("button", { class: "small", onclick: () => { close(); importDialog(); } }, "匯入模組（zip 或資料夾）")));
   if (!projects.length) own.append(h("p", { class: "muted" }, "還沒有。按「新增模組」開始做自己的事件、卡片和遺物。"));
   else own.append(h("ul", { class: "rlist picklist" }, projects.map((p) =>
-    h("li", { class: p.key === S.key ? "sel" : "", onclick: async () => { close(); S.sel = null; await loadProject(p.key); } },
+    h("li", { class: p.key === S.key && R.view !== "ws" ? "sel" : "", onclick: async () => { close(); S.sel = null; await loadProject(p.key); } },
       h("strong", {}, p.name || p.id), " ", h("span", { class: "muted" }, `${p.id} · ${p.events} 事件 · ${p.cards} 卡片 · ${p.relics} 遺物`)))));
   box.append(own);
 

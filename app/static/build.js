@@ -275,6 +275,7 @@ function makeCropper(url, aspect, initial) {
 }
 
 window.addEventListener("DOMContentLoaded", () => {
-  $("#btnBuild").onclick = startBuild;
+  // an installed mod open in the main window builds its workspace instead (repair.js)
+  $("#btnBuild").onclick = () => (typeof R !== "undefined" && R.view === "ws" ? wsBuildButton() : startBuild());
   $("#btnPaths").onclick = () => pathsDialog();
 });

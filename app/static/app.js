@@ -69,6 +69,7 @@ async function loadProjects(selectKey) {
   return false;
 }
 function applySummary(sum) {
+  if (typeof closeWsView === "function") closeWsView();   // back from an installed mod (repair.js)
   S.key = sum.key; S.project = sum.project; S.issues = sum.issues || [];
   if (!S.lang || !langs().includes(S.lang)) S.lang = langs().includes("zht") ? "zht" : langs()[0];
   localStorage.setItem("sts2key", S.key);
@@ -433,6 +434,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); addAiImages(e.dataTransfer.files); };
   document.addEventListener("paste", (e) => { const files = [...e.clipboardData.files]; if (files.length) addAiImages(files); });
   await loadConfig();
-  if (!(await loadProjects()) && window.openModPicker) openModPicker();
+  // reopen what was open last: an installed mod's workspace or one of your own mods
+  const reopened = typeof reopenWorkspace === "function" && await reopenWorkspace();
+  if (!reopened && !(await loadProjects()) && window.openModPicker) openModPicker();
   setInterval(() => { const dl = $("#cardIds"); if (S.project) { dl.innerHTML = ""; S.project.cards.forEach((c) => dl.append(h("option", { value: c.id }))); } }, 2000);
 });

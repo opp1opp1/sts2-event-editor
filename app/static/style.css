@@ -164,3 +164,15 @@ button.pick { font-weight: 600; min-width: 180px; text-align: left; }
 .ctfield { display: grid; grid-template-columns: 7em 1fr; gap: 6px; align-items: start; font-size: 13px; }
 .ctfield textarea { width: 100%; }
 .ctfield.changed span { color: var(--accent); }
+
+/* an installed mod in the main window (same grid as #app, lists scroll on their own) */
+#app[hidden], #wsApp[hidden] { display: none; }
+#wsApp { display: grid; grid-template-columns: 260px 1fr; height: calc(100vh - 46px); }
+#wsApp > aside, #wsApp > main { overflow: auto; }
+.wshead { display: flex; flex-direction: column; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.wshead strong { font-size: 15px; }
+.wssearch { width: 100%; margin-top: 8px; box-sizing: border-box; }
+aside details > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
+aside li .ttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+aside li.small { font-size: 12px; }
+#wsEditor h2 .tag { font-size: 12px; font-weight: normal; margin-left: 6px; }

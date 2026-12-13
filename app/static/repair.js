@@ -219,7 +219,11 @@ async function importMod(id, fresh) {
     const ws = existing.find((w) => w.mod.id === id);
     if (ws && !confirm(`用遊戲裡現在的 ${id} 重新備份並反編譯？改過的程式碼會另存一份，換過的圖會保留。`)) return;
   }
-  const main = document.querySelector(".rmain"); main.innerHTML = "";
+  const dlg = $("#repairDlg");
+  if (!dlg.open) dlg.showModal();
+  let main = document.querySelector("#repairBox .rmain");
+  if (!main) { main = h("div", { class: "rmain" }); shell(main, "重新反編譯：" + id); }
+  main.innerHTML = "";
   let j;
   try { j = await rq("/workspaces", { method: "POST", json: { mod_id: id } }); }
   catch (e) {
@@ -273,53 +277,172 @@ function installedNote(w) {
   return "";
 }
 
-async function openWorkspace(wid) {
+// An installed mod opens in the main window, laid out like your own mods: its
+// cards, relics, events... on the left, AI changes on top, the chosen item below.
+// R.sel is what the editor shows: {type: "item", id} | {type: "file", path, line} | {type: "art"} | {type: "diag"} | null
+function showWsView(on) {
+  $("#app").hidden = on;
+  $("#wsApp").hidden = !on;
+  for (const id of ["#btnSettings", "#btnExport"]) $(id).hidden = on;
+  R.view = on ? "ws" : "";
+  if (!on) { R.ws = null; localStorage.setItem("sts2view", "project"); }
+}
+
+function closeWsView() { if (R.view === "ws") showWsView(false); }
+
+async function reopenWorkspace() {
+  const id = localStorage.getItem("sts2ws");
+  if (localStorage.getItem("sts2view") !== "ws" || !id) return false;
+  return openWorkspace(id, { quiet: true });
+}
+
+function wsBuildButton() {
+  if (!R.ws) return;
+  if (R.ws.code !== false) build(true); else installArt();
+}
+
+async function openWorkspace(wid, opts = {}) {
   const prevId = R.ws && R.ws.id;
-  const main = h("div", { class: "rmain" }, h("span", { class: "spin" }), " 讀取工作區…");
-  let side = shell(main, "模組");
-  try { R.ws = await rq(`/workspaces/${wid}`); } catch (e) { main.textContent = detail(e); return; }
-  R.prop = null;
-  if (prevId !== wid) { R.ctOpen = ""; R.ctKind = ""; R.ctQuery = ""; }
-  R.aiFiles = [];
+  let w;
+  try { w = await rq(`/workspaces/${wid}`); } catch (e) { if (!opts.quiet) alert(detail(e)); return false; }
+  if ($("#repairDlg").open) $("#repairDlg").close();
+  R.ws = w; R.prop = null;
+  if (prevId !== wid) { R.sel = null; R.ctQuery = ""; R.diag = null; R.contents = null; R.ctImages = null; R.ctSaved = ""; R.aiMode = ""; }
+  showWsView(true);
+  localStorage.setItem("sts2view", "ws");
+  localStorage.setItem("sts2ws", wid);
+  $("#curMod").textContent = w.mod.name || w.mod.id;
+  drawWsSide();
+  drawWsMain();
+  loadContents();
+  if (w.code !== false) refreshDiag();
+  return true;
+}
+
+function wsCounts(w) {
+  return { art: Object.keys(w.art || {}).length, text: Object.values(w.text || {}).reduce((a, v) => a + Object.keys(v).length, 0) };
+}
+
+function drawWsSide() {
   const w = R.ws, m = w.mod, code = w.code !== false;
-  side = shell(main, "模組：" + (m.name || m.id));
-  const artCount = Object.keys(w.art || {}).length;
-  const textCount = Object.values(w.text || {}).reduce((a, v) => a + Object.keys(v).length, 0);
-  side.append(h("button", { class: "small", onclick: refreshHome }, "← 遊戲 log"),
-    h("h4", {}, m.name || m.id), h("div", { class: "muted" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}${m.author ? " · " + m.author : ""}`),
-    h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status),
-      artCount ? h("span", { class: "tag" }, `換了 ${artCount} 張圖`) : null,
-      textCount ? h("span", { class: "tag" }, `改了 ${textCount} 段文字`) : null),
-    w.installed_to && (w.installed_now || {}).state !== "other" ? h("p", { class: "muted" }, "你的版本裝在：" + w.installed_to) : "",
-    code ? h("h4", {}, "程式碼") : h("p", { class: "muted" }, "這個模組沒有 dll，只有資源，可以換圖。"),
-    code ? h("ul", { class: "rlist files" }, w.files.map((f) => h("li", { class: R.file && R.file.path === f.path ? "sel" : "", onclick: () => openFile(f.path) },
-      f.changed ? h("b", { style: "color:var(--accent)" }, "● ") : null, f.path))) : "");
+  const side = $("#wsSide");
+  side.innerHTML = "";
+  const n = wsCounts(w);
+  const search = h("input", { class: "wssearch", placeholder: "搜尋名稱或類別", value: R.ctQuery || "" });
+  search.oninput = () => { R.ctQuery = search.value; drawGroups(); };
+  side.append(
+    h("div", { class: "wshead" },
+      h("strong", {}, m.name || m.id),
+      h("span", { class: "muted small" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}${m.author ? " · " + m.author : ""}`),
+      h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status),
+        n.art ? h("span", { class: "tag" }, `換了 ${n.art} 張圖`) : null,
+        n.text ? h("span", { class: "tag" }, `改了 ${n.text} 段文字`) : null),
+      w.installed_to && (w.installed_now || {}).state !== "other" ? h("span", { class: "muted small" }, "你的版本裝在：" + w.installed_to) : ""),
+    search,
+    h("div", { id: "wsGroups" }, h("p", { class: "muted" }, h("span", { class: "spin" }), " 讀取模組內容…")),
+    h("section", {}, h("h3", {}, "圖片"), h("ul", {}, sideLi("art", h("span", { class: "ttl", id: "wsArtCount" }, "全部圖片"), () => selectWs({ type: "art" })))),
+    code ? h("section", {}, h("h3", {}, "檢查結果"), h("ul", { id: "wsIssues", class: "issues" }, h("li", { class: "info" }, "檢查中…"))) : null,
+    code ? h("section", {}, h("details", { open: !!(R.sel && R.sel.type === "file") },
+      h("summary", {}, `程式碼（${w.files.length} 個檔）`),
+      h("ul", {}, w.files.map((f) => sideLi("file:" + f.path,
+        [f.changed ? h("b", { style: "color:var(--accent)" }, "●") : null, h("span", { class: "ttl", title: f.path }, f.path)],
+        () => openFile(f.path), "small"))))) : h("p", { class: "muted" }, "這個模組沒有 dll，只有資源：可以改文字、換圖。"));
+  markSel();
+}
+
+function sideLi(key, kids, onclick, cls) {
+  return h("li", { "data-key": key, class: cls || "", onclick }, kids);
+}
+
+function selKey(sel) {
+  if (!sel) return "";
+  return sel.type === "item" ? "item:" + sel.id : sel.type === "file" ? "file:" + sel.path : sel.type;
+}
+
+function markSel() {
+  const k = selKey(R.sel);
+  document.querySelectorAll("#wsSide li[data-key]").forEach((li) => li.classList.toggle("sel", li.dataset.key === k));
+}
+
+function selectWs(sel) {
+  R.sel = sel;
+  R.ctSaved = "";
+  markSel();
+  drawAiTarget();
+  renderSel();
+}
+
+function drawWsMain() {
+  const w = R.ws, m = w.mod, code = w.code !== false;
+  const main = $("#wsMain");
   main.innerHTML = "";
+  const n = wsCounts(w);
   const codeChanged = w.files.some((f) => f.changed);
   const bar = h("div", { class: "row" },
     code ? h("button", { onclick: () => build(false) }, "編譯檢查") : null,
     code ? h("button", { class: "primary", onclick: () => build(true) }, "編譯並安裝到遊戲") : null,
-    (artCount || textCount) && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖和改好的文字裝進遊戲" }, code ? "只裝新圖和文字（不編譯）" : "安裝到遊戲") : null,
+    (n.art || n.text) && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖和改好的文字裝進遊戲" }, code ? "只裝新圖和文字（不編譯）" : "安裝到遊戲") : null,
     w.installed_to && ["ours", "unknown", undefined].includes((w.installed_now || {}).state) ? h("button", { onclick: restore }, "還原原版") : null,
     code ? h("button", { onclick: () => importMod(m.id) }, "重新反編譯") : null,
     h("span", { class: "grow" }),
+    h("span", { class: "muted small" }, "改好的版本只裝在你自己的 mods 資料夾，不會改到創意工坊的原檔。"),
     h("button", { class: "danger small", onclick: async () => {
       if (!confirm("刪除這個工作區（反編譯出來的程式、你的修改和換過的圖）？原本的模組不受影響。")) return;
-      try { await rq(`/workspaces/${wid}`, { method: "DELETE" }); refreshHome(); } catch (e) { alert(detail(e)); }
+      try {
+        await rq(`/workspaces/${w.id}`, { method: "DELETE" });
+        showWsView(false);
+        if (!(await loadProjects())) openModPicker();
+      } catch (e) { alert(detail(e)); }
     } }, "刪除工作區"));
   const jobHost = h("div");
   R.jobHost = jobHost;
   main.append(bar, installedNote(w), jobHost);
-  main.append(contentsPanel());
   if (code) main.append(aiPanel());
-  main.append(artPanel());
-  if (code) {
-    const diag = h("section", { class: "panel" }, h("h2", {}, "問題"), h("span", { class: "spin" }));
-    const editor = h("section", { class: "panel", id: "rEditor" }, h("h2", {}, "編輯"), h("p", { class: "muted" }, "從左邊選一個檔案，或點問題旁的連結。"));
-    main.append(diag, editor);
-    loadDiag(diag);
-    if (R.file && w.files.some((f) => f.path === R.file.path)) openFile(R.file.path, R.file.line);
+  main.append(h("section", { class: "panel", id: "wsEditor" }));
+  renderSel();
+}
+
+// The editor panel: the chosen item, file, the pictures or the problems.
+function renderSel() {
+  const sec = $("#wsEditor");
+  if (!sec) return;
+  const sel = R.sel;
+  if (sel && sel.type === "file") { openFile(sel.path, sel.line); return; }
+  sec.innerHTML = "";
+  if (sel && sel.type === "art") { loadArt(sec); return; }
+  if (sel && sel.type === "diag") { drawDiag(sec); return; }
+  if (sel && sel.type === "item") {
+    if (!R.contents) { sec.append(h("p", { class: "muted" }, h("span", { class: "spin" }), " 讀取中…")); return; }
+    const it = R.contents.items.find((x) => x.id === sel.id);
+    if (it) { drawItem(sec, it); return; }
+    R.sel = null;
   }
+  sec.append(h("p", { class: "muted" }, R.ws.code !== false
+    ? "從左邊選一個卡片、遺物或事件來編輯，或用上面的 AI 修改。"
+    : "從左邊選一個卡片、遺物或事件來改文字和圖片。"));
+  if (R.contents) sec.append(contentsSummary(R.contents));
+}
+
+async function refreshDiag() {
+  const wid = R.ws.id;
+  let D;
+  try { D = await rq(`/workspaces/${wid}/diagnose`, { method: "POST", json: { log_path: R.logPath, log_text: R.logText } }); }
+  catch (e) { const ul = $("#wsIssues"); if (ul) { ul.innerHTML = ""; ul.append(h("li", { class: "warn" }, detail(e))); } return; }
+  if (!R.ws || R.ws.id !== wid) return;
+  R.diag = D;
+  const ul = $("#wsIssues");
+  if (!ul) return;
+  ul.innerHTML = "";
+  const lb = R.ws.last_build || {};
+  const rows = [];
+  if (D.compile.length) rows.push(["error", `編譯錯誤 ${D.compile.length} 個`]);
+  if ((D.stale_compile || []).length) rows.push(["warn", "上次的編譯錯誤已改掉，要再編譯檢查"]);
+  if (D.runtime.length) rows.push(["error", `遊戲 log 裡的錯誤 ${D.runtime.length} 個`]);
+  if (D.issues.length) rows.push(["warn", `和目前遊戲對不上 ${D.issues.length} 處`]);
+  if (!rows.length) rows.push(["info", !lb.status ? "還沒編譯過，按「編譯檢查」" : lb.status === "succeeded" ? "上次編譯沒有錯誤" : "上次編譯失敗，看編譯輸出"]);
+  for (const [cls, text] of rows) ul.append(h("li", { class: cls, "data-key": "diag", onclick: () => selectWs({ type: "diag" }) }, text));
+  markSel();
+  if (R.sel && R.sel.type === "diag") renderSel();
 }
 
 async function installArt() {
@@ -368,12 +491,6 @@ function lazyImg(src, attrs) {
   const img = h("img", Object.assign({}, attrs, { "data-src": src }));
   if (imgObserver) imgObserver.observe(img); else img.src = src;
   return img;
-}
-
-function artPanel() {
-  const sec = h("section", { class: "panel", id: "rArt" }, h("h2", {}, "圖片"), h("span", { class: "spin" }));
-  loadArt(sec);
-  return sec;
 }
 
 async function loadArt(sec, keepFilter) {
@@ -430,11 +547,10 @@ function imgCard(it, fit, status, reload) {
       file));
 }
 
-async function loadDiag(sec) {
-  try { R.diag = await rq(`/workspaces/${R.ws.id}/diagnose`, { method: "POST", json: { log_path: R.logPath, log_text: R.logText } }); }
-  catch (e) { sec.lastChild.replaceWith(h("p", {}, detail(e))); return; }
-  sec.innerHTML = ""; sec.append(h("h2", {}, "問題"));
+function drawDiag(sec) {
+  sec.innerHTML = ""; sec.append(h("h2", {}, "檢查結果"));
   const D = R.diag;
+  if (!D) { sec.append(h("p", { class: "muted" }, h("span", { class: "spin" }), " 檢查中…")); return; }
   const link = (file, line) => file ? h("a", { href: "#", onclick: (e) => { e.preventDefault(); openFile(file, line); } }, `${file}${line ? ":" + line : ""}`) : null;
   const lb = R.ws.last_build || {};
   if (!lb.status) sec.append(h("p", { class: "muted" }, "還沒編譯過。按「編譯檢查」看這個模組對你目前的遊戲有哪些編譯錯誤。"));
@@ -444,10 +560,11 @@ async function loadDiag(sec) {
   for (const c of D.cleaned || []) sec.append(h("p", { class: "muted" }, "已自動修正反編譯瑕疵：" + c));
   if ((D.stale_compile || []).length) sec.append(h("p", { class: "warnbox" }, `上次編譯的 ${D.stale_compile.length} 個錯誤所在的程式碼已經改掉了（${D.stale_compile.map((e) => e.file + ":" + e.line).join("、")}）。按「編譯檢查」看現在還剩哪些。`));
   if (D.runtime.length) sec.append(h("h4", {}, `遊戲 log 裡這個模組的錯誤（${D.runtime.length}）`), ...D.runtime.slice(0, 30).map(blockView));
-  else sec.append(h("p", { class: "muted" }, R.log ? "目前讀的 log 裡沒有這個模組的錯誤。" : "還沒讀遊戲 log。"));
+  else sec.append(h("p", { class: "muted" }, R.log ? "目前讀的 log 裡沒有這個模組的錯誤。" : "還沒讀遊戲 log（上面的「看遊戲 log」）。"));
   if (D.issues.length) sec.append(h("h4", {}, `和目前遊戲對不上的地方（${D.issues.length}）`), h("p", { class: "muted" }, "這些是編譯器抓不到、要到遊戲裡才會出錯的寫法，例如 Harmony 修補的目標和用名字找的欄位。"),
     h("ul", { class: "errlist" }, D.issues.map((i) => h("li", {}, h("div", {}, i.message), h("div", { class: "muted" }, link(i.file, i.line))))));
   else if (!D.metadata_ready) sec.append(h("p", { class: "muted" }, "沒辦法讀遊戲的 dll，所以跳過 Harmony 和反射名稱的檢查。"));
+  if (R.ws.code !== false) sec.append(h("div", { class: "row" }, h("button", { onclick: () => focusAi("fix") }, "請 AI 依這些錯誤修")));
 }
 
 async function build(install) {
@@ -475,31 +592,81 @@ async function restore() {
 }
 
 // ------------------------------------------------------- AI change / fix
+// Same idea as "AI 生成" for your own mods: pick what to change, describe it.
+const AI_MODES = {
+  item: { label: "修改目前選取的", button: "修改", hint: "想怎麼改？例如「傷害改成 6、升級加 2」「每回合只觸發一次」。" },
+  modify: { label: "照描述修改整個模組", button: "修改", hint: "想怎麼改？例如「鋼鐵之心太強了，傷害改成 6」「所有遺物的金幣減半」。編輯器會從名字找出相關的檔案。" },
+  fix: { label: "修復 BUG", button: "修復", hint: "可以寫你在遊戲裡看到的狀況，例如「拿到遺物後沒反應」，也可以留空。AI 會看編譯錯誤、遊戲 log 和檢查結果。" },
+};
+
+function aiTarget() {
+  const sel = R.sel;
+  if (sel && sel.type === "file") return { file: sel.path, name: sel.path.split("/").pop() };
+  if (sel && sel.type === "item" && R.contents) {
+    const it = R.contents.items.find((x) => x.id === sel.id);
+    if (it && it.file) return { file: it.file, name: ctTitle(it), cls: it.class };
+    if (it) return { file: "", name: ctTitle(it), textOnly: true };
+  }
+  return null;
+}
+
 function aiPanel() {
-  const ins = h("textarea", { id: "rAiText", rows: 3, placeholder: "想怎麼改？例如「鋼鐵之心太強了，傷害改成 6、升級加 2」「這個遺物每回合只觸發一次」。\n修 BUG 時可以寫你在遊戲裡看到的狀況，例如「拿到遺物後沒反應」，也可以留空。" });
+  const ins = h("textarea", { id: "rAiText", rows: 3 });
   const useLog = h("input", { type: "checkbox", checked: true });
-  ins.oninput = () => { if (!ins.value.trim()) R.aiFiles = []; };   // files picked from "模組內容" stay until cleared
+  const logLabel = h("label", { title: "修 BUG 時一起看遊戲 log" }, useLog, " 一起看遊戲 log");
+  const radios = h("div", { class: "row", id: "rAiModes" });
+  const go = h("button", { class: "primary" });
   const out = h("div");
-  const ask = async (mode, btn) => {
-    if (mode === "modify" && !ins.value.trim()) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, "請先寫想怎麼改。")); return; }
-    btn.disabled = true;
-    out.innerHTML = mode === "modify" ? '<span class="spin"></span> AI 正在找相關的程式並提出修改…'
-      : '<span class="spin"></span> AI 正在看程式碼，每個有問題的檔案問一次，可能要幾分鐘…';
+  const ask = async () => {
+    const mode = R.aiMode || "modify";
+    const t = aiTarget();
+    if (mode !== "fix" && !ins.value.trim()) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, "請先寫想怎麼改。")); return; }
+    if (mode === "item" && !(t && t.file)) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, t ? "這一項只有文字、沒有程式碼，文字請直接在下面改。" : "先從左邊選一項。")); return; }
+    go.disabled = true;
+    out.innerHTML = mode === "fix" ? '<span class="spin"></span> AI 正在看程式碼，每個有問題的檔案問一次，可能要幾分鐘…'
+      : '<span class="spin"></span> AI 正在找相關的程式並提出修改…';
+    const instructions = mode === "item" ? `「${t.name}」${t.cls ? `（${t.cls}）` : ""}：${ins.value}` : ins.value;
     try {
       R.prop = await rq(`/workspaces/${R.ws.id}/ai-fix`, { method: "POST",
-        json: { mode, instructions: ins.value, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
-          files: [...new Set([...(R.aiFiles || []), ...(R.file ? [R.file.path] : [])])] } });
+        json: { mode: mode === "fix" ? "fix" : "modify", instructions, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
+          files: mode === "item" ? [t.file] : [] } });
       drawProposal(out);
     } catch (e) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, detail(e))); }
-    btn.disabled = false;
+    go.disabled = false;
   };
-  const change = h("button", { class: "primary", onclick: () => ask("modify", change) }, "照描述修改");
-  const repair = h("button", { onclick: () => ask("fix", repair) }, "修復 BUG");
-  return h("section", { class: "panel" }, h("h2", {}, "用 AI 修改"), ins,
-    h("div", { class: "row" }, change, repair, h("label", { title: "修復 BUG 時一起看遊戲 log" }, useLog, " 修 BUG 時一起看遊戲 log")),
-    h("p", { class: "muted" }, "「照描述修改」會找出跟你描述有關的檔案（左邊點開的檔案會優先）；「修復 BUG」看編譯錯誤、log 和下面的問題。AI 只會提出修改，你勾選並按套用之前不會動到程式碼。"),
-    S.cfg ? h("p", { class: "muted" }, `用的模型：${S.cfg.repair_model || "未設定"}（推理：${({ default: "模型預設", off: "關閉", low: "低", medium: "中", high: "高" })[S.cfg.repair_reasoning] || S.cfg.repair_reasoning || "預設"}） `,
-      h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAISettings(); } }, "換模型")) : "", out);
+  go.onclick = ask;
+  R.aiDraw = () => {
+    const t = aiTarget();
+    if (!R.aiMode) R.aiMode = t && t.file ? "item" : "modify";
+    if (R.aiMode === "item" && !(t && t.file)) R.aiMode = "modify";
+    radios.innerHTML = "";
+    for (const [k, v] of Object.entries(AI_MODES)) {
+      const disabled = k === "item" && !(t && t.file);
+      const label = k === "item" ? `${v.label}：${t ? t.name : "（先從左邊選一項）"}${t && t.textOnly ? "（只有文字）" : ""}` : v.label;
+      const rb = h("input", { type: "radio", name: "rAiMode", value: k, checked: R.aiMode === k, disabled });
+      rb.onchange = () => { R.aiMode = k; R.aiDraw(); };
+      radios.append(h("label", { class: disabled ? "muted" : "" }, rb, " ", label));
+    }
+    ins.placeholder = AI_MODES[R.aiMode].hint;
+    go.textContent = AI_MODES[R.aiMode].button;
+    logLabel.hidden = R.aiMode !== "fix";
+  };
+  R.aiDraw();
+  return h("section", { class: "panel", id: "rAi" }, h("h2", {}, "AI 修改"), radios, ins,
+    h("div", { class: "row" }, go, logLabel,
+      S.cfg ? h("span", { class: "muted" }, `模型：${S.cfg.repair_model || "未設定"}（推理：${({ default: "模型預設", off: "關閉", low: "低", medium: "中", high: "高" })[S.cfg.repair_reasoning] || S.cfg.repair_reasoning || "預設"}） `,
+        h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAISettings(); } }, "換模型")) : ""),
+    h("p", { class: "muted small" }, "AI 只會提出修改，你勾選並按套用之前不會動到程式碼。"), out);
+}
+
+function drawAiTarget() { if (R.aiDraw && $("#rAiModes")) R.aiDraw(); }
+
+function focusAi(mode) {
+  if (!$("#rAiText")) return;
+  if (mode) R.aiMode = mode;
+  drawAiTarget();
+  $("#rAi").scrollIntoView({ block: "start" });
+  $("#rAiText").focus();
 }
 
 function drawProposal(out) {
@@ -537,16 +704,19 @@ function drawProposal(out) {
 
 // --------------------------------------------------------------- editor
 async function openFile(path, line) {
-  const sec = $("#rEditor");
+  const sec = $("#wsEditor");
   if (!sec) return;
+  if (!(R.sel && R.sel.type === "file" && R.sel.path === path)) { R.sel = { type: "file", path, line }; R.ctSaved = ""; markSel(); drawAiTarget(); }
+  R.sel.line = line;
+  const det = document.querySelector("#wsSide details");
+  if (det) det.open = true;
   let f;
-  try { f = await rq(`/workspaces/${R.ws.id}/file?path=${encodeURIComponent(path)}`); } catch (e) { alert(detail(e)); return; }
-  R.file = { path, line };
-  document.querySelectorAll(".rlist.files li").forEach((li) => li.classList.toggle("sel", li.textContent.replace(/^● /, "") === path));
+  try { f = await rq(`/workspaces/${R.ws.id}/file?path=${encodeURIComponent(path)}`); } catch (e) { sec.innerHTML = ""; sec.append(h("p", { class: "warnbox" }, detail(e))); return; }
+  if (!(R.sel && R.sel.type === "file" && R.sel.path === path)) return;   // something else was picked meanwhile
   const ta = h("textarea", { class: "rcode", spellcheck: "false", rows: 28, value: f.text });
   const status = h("span", { class: "muted" });
   sec.innerHTML = "";
-  sec.append(h("h2", {}, "編輯：" + path),
+  sec.append(h("h2", {}, "程式碼：" + path),
     h("div", { class: "row" },
       h("button", { class: "primary", onclick: async () => {
         try { await rq(`/workspaces/${R.ws.id}/file`, { method: "PUT", json: { path, text: ta.value } }); status.textContent = "已儲存"; }
