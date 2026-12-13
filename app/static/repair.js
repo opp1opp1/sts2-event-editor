@@ -212,7 +212,9 @@ async function loadDiag(sec) {
   if (!lb.status) sec.append(h("p", { class: "muted" }, "還沒編譯過。按「編譯檢查」看這個模組對你目前的遊戲有哪些編譯錯誤。"));
   if (D.compile.length) sec.append(h("h4", {}, `編譯錯誤（${D.compile.length}）`), h("ul", { class: "errlist" }, D.compile.slice(0, 60).map((e) =>
     h("li", {}, h("div", {}, e.code ? h("code", {}, e.code) : null, " ", e.message), h("div", { class: "muted" }, link(e.file, e.line)), e.source ? h("pre", { class: "code src" }, e.source) : null))));
-  else if (lb.status) sec.append(h("p", {}, lb.status === "succeeded" ? "✓ 上次編譯沒有錯誤。" : "上次編譯失敗，但不是程式碼的錯誤，請看編譯的輸出記錄。"));
+  else if (lb.status && !(D.stale_compile || []).length) sec.append(h("p", {}, lb.status === "succeeded" ? "✓ 上次編譯沒有錯誤。" : "上次編譯失敗，但不是程式碼的錯誤，請看編譯的輸出記錄。"));
+  for (const c of D.cleaned || []) sec.append(h("p", { class: "muted" }, "已自動修正反編譯瑕疵：" + c));
+  if ((D.stale_compile || []).length) sec.append(h("p", { class: "warnbox" }, `上次編譯的 ${D.stale_compile.length} 個錯誤所在的程式碼已經改掉了（${D.stale_compile.map((e) => e.file + ":" + e.line).join("、")}）。按「編譯檢查」看現在還剩哪些。`));
   if (D.runtime.length) sec.append(h("h4", {}, `遊戲 log 裡這個模組的錯誤（${D.runtime.length}）`), ...D.runtime.slice(0, 30).map(blockView));
   else sec.append(h("p", { class: "muted" }, R.log ? "目前讀的 log 裡沒有這個模組的錯誤。" : "還沒讀遊戲 log。"));
   if (D.issues.length) sec.append(h("h4", {}, `和目前遊戲對不上的地方（${D.issues.length}）`), h("p", { class: "muted" }, "這些是編譯器抓不到、要到遊戲裡才會出錯的寫法，例如 Harmony 修補的目標和用名字找的欄位。"),
@@ -251,7 +253,7 @@ function aiPanel() {
   const out = h("div");
   const go = h("button", { class: "primary", onclick: async () => {
     go.disabled = true;
-    out.innerHTML = '<span class="spin"></span> AI 正在看程式碼，可能要一兩分鐘…';
+    out.innerHTML = '<span class="spin"></span> AI 正在看程式碼，每個有問題的檔案問一次，可能要幾分鐘…';
     try {
       R.prop = await rq(`/workspaces/${R.ws.id}/ai-fix`, { method: "POST",
         json: { instructions: ins.value, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
@@ -270,6 +272,7 @@ function drawProposal(out) {
   const P = R.prop;
   if (P.summary) out.append(h("p", { style: "white-space:pre-wrap" }, P.summary));
   for (const u of P.unresolved || []) out.append(h("p", { class: "warnbox" }, "沒把握的地方：" + u));
+  for (const f of P.failures || []) out.append(h("p", { class: "warnbox" }, `${f.files.join("、")}：AI 這次沒回好，${f.error}。可以再按一次「請 AI 提出修正」重試。`));
   if (!P.edits || !P.edits.length) return;
   const boxes = [];
   out.append(...P.edits.map((e) => {

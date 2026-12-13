@@ -157,6 +157,49 @@ def test_clean_decompiled():
     print("ok test_clean_decompiled")
 
 
+def test_chat_json_robust():
+    import asyncio
+    import httpx
+    from app.ai import client as aic
+    real = httpx.AsyncClient
+
+    def run(replies):
+        sent = []
+
+        def handler(req):
+            body = json.loads(req.content)
+            sent.append(body)
+            r = replies[min(len(sent) - 1, len(replies) - 1)]
+            if isinstance(r, tuple):
+                return httpx.Response(r[0], text=r[1])
+            return httpx.Response(200, json=r)
+
+        aic.httpx.AsyncClient = lambda timeout=None: real(transport=httpx.MockTransport(handler))
+        try:
+            return asyncio.run(aic.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, max_tokens=4096)), sent
+        except aic.AIError as e:
+            return e, sent
+        finally:
+            aic.httpx.AsyncClient = real
+
+    msg = lambda content, fin="stop": {"choices": [{"message": {"content": content}, "finish_reason": fin}]}  # noqa: E731
+    r, sent = run([msg('{"edits": [{"a": 1', "length"), msg('{"edits": []}')])
+    assert r == {"edits": []} and sent[1]["max_tokens"] > sent[0]["max_tokens"], (r, sent)
+    r, sent = run([msg("Sure! Here is the fix: change line 3."), msg('```json\n{"ok": true}\n```')])
+    assert r == {"ok": True} and sent[1]["messages"][1]["role"] == "assistant", (r, sent)
+    r, sent = run([(400, "response_format json_schema not supported"), msg('{"ok": 1}')])
+    assert r == {"ok": 1} and sent[1]["response_format"]["type"] == "json_object"
+    r, sent = run([msg("", "length")])
+    assert isinstance(r, aic.AIError) and "finish_reason" in str(r), r
+    r, sent = run([msg("I cannot help with that.")])
+    assert isinstance(r, aic.AIError) and "I cannot help" in str(r), r
+    r, sent = run([{"error": {"message": "rate limited"}}])
+    assert isinstance(r, aic.AIError) and "rate limited" in str(r)
+    r, sent = run([(502, "upstream exploded")])
+    assert isinstance(r, aic.AIError) and "502" in str(r) and "upstream exploded" in str(r)
+    print("ok test_chat_json_robust")
+
+
 def test_managed_check():
     assert not metadata.is_managed(Path(sys.executable))
     print("ok test_managed_check")
@@ -238,7 +281,8 @@ def test_end_to_end():
     # AI (faked): first answer has one bad find -> the retry fixes it
     seen = []
 
-    async def fake_chat(messages, schema, schema_name="", temperature=0.8, timeout=180):
+    async def fake_chat(messages, schema, schema_name="", temperature=0.8, timeout=180, max_tokens=None):
+        assert max_tokens and max_tokens >= 4096
         seen.append(messages)
         prompt = messages[1]["content"]
         assert "static int Damage(int amount, int times, bool silent)" in prompt, prompt[:2000]
@@ -264,6 +308,8 @@ def test_end_to_end():
     ok(c.post("/api/repair/workspaces/CoolMod/apply", json={"proposal_id": prop["id"], "edits": [0, 1, 2]}))
     w = ok(c.get("/api/repair/workspaces/CoolMod"))
     assert w["issues"] == [], w["issues"]
+    dg = ok(c.post("/api/repair/workspaces/CoolMod/diagnose", json={}))
+    assert dg["compile"] == [] and any(e["code"] == "CS7036" for e in dg["stale_compile"]), dg["compile"]
     assert sum(f["changed"] for f in w["files"]) == 3
 
     # undo + redo by hand through the file API
@@ -315,6 +361,7 @@ if __name__ == "__main__":
     test_log_parse()
     test_edit_matching()
     test_clean_decompiled()
+    test_chat_json_robust()
     test_managed_check()
     test_end_to_end()
     print("ALL OK")

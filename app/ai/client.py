@@ -26,45 +26,117 @@ def _headers(key: str) -> dict[str, str]:
 
 
 def extract_json(text: str) -> dict:
-    text = text.strip()
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if m:
-        text = m.group(1)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < 0:
+    """The first JSON object in the reply: fenced ```json blocks first, then any {...}."""
+    text = (text or "").strip()
+    if not text:
+        raise AIError("模型沒有回傳 JSON（回覆是空的）")
+    candidates = [m.group(1) for m in re.finditer(r"```(?:json|JSON)?\s*(.*?)```", text, re.S)] + [text]
+    dec = json.JSONDecoder()
+    last_err = None
+    for c in candidates:
+        for m in re.finditer(r"\{", c):
+            try:
+                obj, _ = dec.raw_decode(c[m.start():])
+            except json.JSONDecodeError as e:
+                last_err = e
+                continue
+            if isinstance(obj, dict):
+                return obj
+    if "{" not in text:
         raise AIError("模型沒有回傳 JSON")
-    return json.loads(text[start:end + 1])
+    raise AIError(f"模型回傳的 JSON 不完整或有語法錯誤（{last_err}）")
+
+
+def _preview(s: str, n: int = 400) -> str:
+    s = (s or "").strip().replace("\r", "")
+    return s if len(s) <= n else s[:n] + f"…（共 {len(s)} 字）"
+
+
+def _content(data: dict) -> tuple[str, str]:
+    """(content, finish_reason) of an OpenAI-style response, or AIError."""
+    if isinstance(data, dict) and data.get("error"):
+        err = data["error"]
+        raise AIError("AI 端點回報錯誤：" + _preview(err.get("message", str(err)) if isinstance(err, dict) else str(err)))
+    try:
+        ch = data["choices"][0]
+        msg = ch.get("message") or {}
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise AIError(f"AI 回應格式不明：{_preview(str(data), 300)}") from e
+    content = msg.get("content")
+    if isinstance(content, list):  # some providers return parts
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return content or "", str(ch.get("finish_reason") or "")
 
 
 async def chat_json(messages: list[dict], schema: dict, schema_name: str = "result",
-                    temperature: float = 0.8, timeout: float = 180) -> dict:
+                    temperature: float = 0.8, timeout: float = 180, max_tokens: int | None = None) -> dict:
+    """Ask for a JSON object. Tries json_schema, then json_object, then plain text.
+    If the reply is cut off (finish_reason=length) it asks again with more room;
+    if it is not valid JSON it asks once more with the parse error. Errors say
+    what the model actually sent back."""
     if not settings.ai_model:
         raise AIError("尚未設定 STS2_AI_MODEL（例如在 .env 設定 OpenRouter 上支援看圖的模型）")
     url = f"{settings.ai_base_url}/chat/completions"
-    body = {"model": settings.ai_model, "messages": messages, "temperature": temperature}
-    attempts = [
+    formats = [
         {"response_format": {"type": "json_schema",
                              "json_schema": {"name": schema_name, "schema": schema, "strict": False}}},
         {"response_format": {"type": "json_object"}},
         {},
     ]
+    msgs = list(messages)
+    tokens = max_tokens
     last = ""
+    grew = fixed = False
     async with httpx.AsyncClient(timeout=timeout) as cx:
-        for extra in attempts:
-            resp = await cx.post(url, headers=_headers(settings.ai_api_key), json={**body, **extra})
-            if resp.status_code == 400 and extra:
+        fi = 0
+        while fi < len(formats):
+            extra = dict(formats[fi])
+            body = {"model": settings.ai_model, "messages": msgs, "temperature": temperature, **extra}
+            if tokens:
+                body["max_tokens"] = tokens
+            try:
+                resp = await cx.post(url, headers=_headers(settings.ai_api_key), json=body)
+            except httpx.TimeoutException:
+                raise AIError(f"AI 端點超過 {int(timeout)} 秒沒有回應（模型 {settings.ai_model}）") from None
+            except httpx.HTTPError as e:
+                raise AIError(f"連不到 AI 端點 {settings.ai_base_url}：{e}") from None
+            if resp.status_code in (400, 422) and tokens and "max_tokens" in resp.text.lower():
+                tokens = None          # endpoint rejects this max_tokens: let it choose
+                continue
+            if resp.status_code in (400, 422) and extra:
                 last = resp.text[:500]
+                fi += 1
                 continue  # endpoint doesn't support this response_format
             if resp.status_code >= 400:
-                raise AIError(f"AI 端點回應 {resp.status_code}：{resp.text[:500]}")
-            data = resp.json()
+                raise AIError(f"AI 端點回應 HTTP {resp.status_code}：{_preview(resp.text, 500)}")
             try:
-                content = data["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, TypeError) as e:
-                raise AIError(f"AI 回應格式不明：{str(data)[:300]}") from e
-            if isinstance(content, list):  # some providers return parts
-                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-            return extract_json(content or "")
+                data = resp.json()
+            except ValueError:
+                raise AIError(f"AI 端點回了不是 JSON 的內容（HTTP {resp.status_code}）：{_preview(resp.text)}") from None
+            content, finish = _content(data)
+            try:
+                return extract_json(content)
+            except (AIError, ValueError) as e:
+                err = e
+            if finish == "length" and not grew:
+                grew = True            # cut off: same request with more room
+                tokens = max(tokens or 4096, 8192) * 2
+                continue
+            if not fixed and content.strip():
+                fixed = True           # one retry that shows the model its own broken reply
+                msgs = list(messages) + [
+                    {"role": "assistant", "content": content[:20000]},
+                    {"role": "user", "content": f"That reply could not be parsed as JSON ({err}). "
+                     "Reply again with ONLY the complete JSON object, no markdown, no explanation. "
+                     "Keep it short: fewer or smaller edits are fine."}]
+                continue
+            if not content.strip() and fi + 1 < len(formats):
+                fi += 1                # empty reply: some models only answer without response_format
+                continue
+            usage = data.get("usage") or {}
+            raise AIError(f"{err}。模型 {settings.ai_model}，finish_reason={finish or '無'}"
+                          + (f"，輸出 {usage.get('completion_tokens')} tokens" if usage.get("completion_tokens") else "")
+                          + (f"。回覆開頭：{_preview(content)}" if content.strip() else "（回覆是空的，可能是推理模型把額度用完了）"))
     raise AIError(f"AI 端點拒絕了所有請求格式：{last}")
 
 

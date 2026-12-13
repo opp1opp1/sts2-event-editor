@@ -370,3 +370,21 @@ def api_context(game: Game, errors: list[dict], runtime: list[dict], issues: lis
         out.append(d)
         total += len(d)
     return {"types": out, "hints": list(dict.fromkeys(hints))[:40]}
+
+
+def live_errors(errors: list[dict], idx: "SourceIndex") -> tuple[list[dict], list[dict]]:
+    """Split the last build's errors into ones still in the code and ones whose
+    source line is gone (fixed by hand, by an applied edit or by the automatic
+    decompiler cleanup since that build)."""
+    live, stale = [], []
+    squash = lambda t: re.sub(r"\s+", "", t or "")  # noqa: E731
+    for e in errors:
+        if e.get("kind", "error") != "error":
+            continue
+        text = idx.files.get(e.get("file") or "")
+        src = squash(e.get("source"))
+        if text is not None and src and src not in squash(text):
+            stale.append(e)
+        else:
+            live.append(e)
+    return live, stale

@@ -2,6 +2,7 @@
 edits; nothing is written until the user picks which edits to apply."""
 from __future__ import annotations
 
+import asyncio
 import difflib
 import json
 import re
@@ -14,7 +15,10 @@ from ..config import settings
 from . import analyze, workspace
 
 MAX_FILE_CHARS = 40000
-MAX_REQUEST_CHARS = 110000
+MAX_REQUEST_CHARS = 60000
+MAX_REQUESTS = 12        # one request per problem file (small files share one)
+PARALLEL = 3
+MAX_TOKENS = 8192
 
 SYSTEM = """You repair a Slay the Spire 2 mod (C#, Godot 4 .NET, usually Harmony and BaseLib) that broke after a game update.
 The source was decompiled from the mod's DLL with ILSpy, so names of locals may be odd; do not tidy or reformat.
@@ -120,10 +124,11 @@ def file_block(rel: str, text: str, lines_of_interest: list[int]) -> str:
 def gather(d: Path, st: dict, runtime: list[dict], extra_files: list[str]) -> dict:
     """Everything the AI needs, grouped by file."""
     src = workspace.src_dir(d)
+    workspace.clean_decompiled(src)
     idx = analyze.SourceIndex(src)
     game = analyze.Game(st.get("references", []))
     issues = analyze.static_checks(idx, game)
-    errors = [e for e in (st.get("last_build") or {}).get("errors", []) if e.get("kind") == "error"]
+    errors, _stale = analyze.live_errors((st.get("last_build") or {}).get("errors", []), idx)
     per_file: dict[str, list[int]] = {}
     for e in errors:
         if e.get("file") in idx.files:
@@ -146,10 +151,10 @@ def gather(d: Path, st: dict, runtime: list[dict], extra_files: list[str]) -> di
             per_file.setdefault(f, [])
     ctx = analyze.api_context(game, errors, rt, issues, idx.files)
     return {"idx": idx, "errors": errors, "runtime": rt, "issues": issues, "per_file": per_file, "context": ctx,
-            "game_ready": game.ready}
+            "game": game, "game_ready": game.ready}
 
 
-def build_prompt(st: dict, g: dict, files: list[str], instructions: str) -> str:
+def build_prompt(st: dict, g: dict, files: list[str], instructions: str, first: bool = True) -> str:
     mod = st["mod"]
     out = [f"Mod: {mod.get('name')} (id {mod.get('id')}, version {mod.get('version')}, assembly {mod.get('assembly')})"]
     if instructions.strip():
@@ -161,21 +166,26 @@ def build_prompt(st: dict, g: dict, files: list[str], instructions: str) -> str:
         for e in errs[:80]:
             out.append(f"- {e.get('file')}:{e.get('line')} {e.get('code')}: {e.get('message')}"
                        + (f"\n    > {e['source']}" if e.get("source") else ""))
-    if g["runtime"]:
+    rts = [b for b in g["runtime"] if (b.get("location") or {}).get("file") in fs
+           or (not b.get("location") and first)]
+    if rts:
         out.append("Runtime errors from the game log (count = how many times):")
-        for b in g["runtime"][:20]:
+        for b in rts[:20]:
             loc = b.get("location")
             out.append(f"- [{b['count']}x] {b.get('exception') or b['kind']}: {b.get('message', '')[:400]}"
                        + (f"\n    at {loc['file']}:{loc.get('line')}" if loc else ""))
-            frames = b.get("frames") or []
-            for f in frames[:6]:
-                out.append(f"      at {f['where']}")
+            raw = (b.get("text") or "").strip()
+            if raw:   # the whole block: Harmony puts the real cause in inner exceptions
+                out.append("    log text:\n" + "\n".join("      " + ln for ln in raw[:1800].splitlines()))
+            else:
+                for f in (b.get("frames") or [])[:6]:
+                    out.append(f"      at {f['where']}")
     iss = [i for i in g["issues"] if i["file"] in fs]
     if iss:
         out.append("Static checks (string names that no longer match the game):")
         for i in iss:
             out.append(f"- {i['file']}:{i['line']} {i['message']}")
-    ctx = g["context"]
+    ctx = analyze.api_context(g["game"], errs, rts, iss, g["idx"].files) if g.get("game") else g["context"]
     if ctx["hints"]:
         out.append("Hints from the current game assemblies:\n" + "\n".join("- " + h for h in ctx["hints"]))
     if ctx["types"]:
@@ -187,19 +197,42 @@ def build_prompt(st: dict, g: dict, files: list[str], instructions: str) -> str:
 
 
 def batches(files: list[str], sizes: dict[str, int]) -> list[list[str]]:
+    """One request per file so each answer stays short; small files share one."""
     out: list[list[str]] = []
     cur: list[str] = []
     total = 0
     for f in files:
         sz = min(sizes.get(f, 0), MAX_FILE_CHARS + 4000)
-        if cur and total + sz > MAX_REQUEST_CHARS:
+        if cur and (total + sz > 12000 or total + sz > MAX_REQUEST_CHARS):
             out.append(cur)
             cur, total = [], 0
         cur.append(f)
         total += sz
     if cur:
         out.append(cur)
-    return out[:6]
+    return out[:MAX_REQUESTS]
+
+
+async def _ask(st: dict, g: dict, group: list[str], instructions: str, first: bool) -> dict:
+    prompt = build_prompt(st, g, group, instructions, first)
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+    res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300, max_tokens=MAX_TOKENS)
+    edits = check_edits(g["idx"].files, res.get("edits") or [], group)
+    bad = [e for e in edits if e["error"]]
+    if bad:   # one retry for edits whose find text did not match
+        fb = "\n".join(f"- edit {i}: file {e['file']}: {e['error']}. find was:\n{e['find'][:600]}"
+                       for i, e in enumerate(bad))
+        msgs += [{"role": "assistant", "content": json.dumps(res, ensure_ascii=False)},
+                 {"role": "user", "content": "These edits could not be applied:\n" + fb +
+                  "\nReturn the full corrected JSON (all edits again), copying find text exactly."}]
+        try:
+            res2 = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.1, timeout=300, max_tokens=MAX_TOKENS)
+            edits2 = check_edits(g["idx"].files, res2.get("edits") or [], group)
+            if sum(1 for e in edits2 if not e["error"]) >= sum(1 for e in edits if not e["error"]):
+                res, edits = res2, edits2
+        except AIError:
+            pass
+    return {"res": res, "edits": edits}
 
 
 async def propose(d: Path, runtime: list[dict], instructions: str = "", extra_files: list[str] | None = None) -> dict:
@@ -214,33 +247,38 @@ async def propose(d: Path, runtime: list[dict], instructions: str = "", extra_fi
         return {"id": "", "summary": "目前是離線示範模式（STS2_AI_BASE_URL=mock），AI 不會修程式。請在 .env 設定真的 AI 端點，或直接在下面手動修改。",
                 "edits": [], "unresolved": [], "issues": g["issues"]}
     sizes = {f: len(g["idx"].files[f]) for f in files}
-    all_edits: list[dict] = []
-    summaries, unresolved = [], []
-    for group in batches(files, sizes):
-        prompt = build_prompt(st, g, group, instructions)
-        msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
-        res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300)
-        edits = check_edits(g["idx"].files, res.get("edits") or [], group)
-        bad = [e for e in edits if e["error"]]
-        if bad:   # one retry for edits whose find text did not match
-            fb = "\n".join(f"- edit {i}: file {e['file']}: {e['error']}. find was:\n{e['find'][:600]}"
-                           for i, e in enumerate(bad))
-            msgs += [{"role": "assistant", "content": json.dumps(res, ensure_ascii=False)},
-                     {"role": "user", "content": "These edits could not be applied:\n" + fb +
-                      "\nReturn the full corrected JSON (all edits again), copying find text exactly."}]
+    groups = batches(files, sizes)
+    skipped = files[sum(len(x) for x in groups):]
+    sem = asyncio.Semaphore(PARALLEL)
+
+    async def one(i: int, group: list[str]):
+        async with sem:
             try:
-                res2 = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.1, timeout=300)
-                edits2 = check_edits(g["idx"].files, res2.get("edits") or [], group)
-                if sum(1 for e in edits2 if not e["error"]) >= sum(1 for e in edits if not e["error"]):
-                    res, edits = res2, edits2
-            except AIError:
-                pass
-        all_edits += edits
+                return await _ask(st, g, group, instructions, i == 0)
+            except AIError as e:
+                return {"error": str(e)}
+
+    results = await asyncio.gather(*(one(i, grp) for i, grp in enumerate(groups)))
+    all_edits: list[dict] = []
+    summaries, unresolved, failures = [], [], []
+    for group, r in zip(groups, results):
+        if "error" in r:
+            failures.append({"files": group, "error": r["error"]})
+            continue
+        res = r["res"]
+        all_edits += r["edits"]
         if res.get("summary"):
             summaries.append(str(res["summary"]))
         unresolved += [str(u) for u in res.get("unresolved") or []]
+    if failures and len(failures) == len(groups):
+        raise AIError(failures[0]["error"] + (f"（{len(groups)} 次請求都失敗）" if len(groups) > 1 else ""))
+    for i, e in enumerate(all_edits):
+        e["index"] = i
+    if skipped:
+        unresolved.append(f"一次最多看 {MAX_REQUESTS} 組檔案，這些這次沒看：{'、'.join(skipped)}。套用後再按一次可以繼續。")
     prop = {"id": uuid.uuid4().hex[:10], "created": time.time(), "summary": "\n".join(summaries),
-            "edits": all_edits, "unresolved": unresolved, "issues": g["issues"], "instructions": instructions}
+            "edits": all_edits, "unresolved": unresolved, "failures": failures, "issues": g["issues"],
+            "instructions": instructions, "requests": len(groups)}
     st = workspace.load_state(d)
     st["proposal"] = prop
     workspace.save_state(d, st)

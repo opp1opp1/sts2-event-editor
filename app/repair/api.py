@@ -314,6 +314,7 @@ def diagnose(wid: str, body: Diagnose = Diagnose()) -> dict:
     d = _ws(wid)
     st = workspace.load_state(d)
     blocks = _runtime_for(d, body)
+    cleaned = workspace.clean_decompiled(workspace.src_dir(d))
     idx = analyze.SourceIndex(workspace.src_dir(d))
     for b in blocks:
         for f in b.get("frames", []):
@@ -322,7 +323,8 @@ def diagnose(wid: str, body: Diagnose = Diagnose()) -> dict:
                 b["location"] = loc
                 break
     game = analyze.Game(st.get("references", []))
-    return {"compile": (st.get("last_build") or {}).get("errors", []), "runtime": blocks,
+    live, stale = analyze.live_errors((st.get("last_build") or {}).get("errors", []), idx)
+    return {"compile": live, "stale_compile": stale, "cleaned": cleaned, "runtime": blocks,
             "issues": analyze.static_checks(idx, game), "metadata_ready": game.ready}
 
 
