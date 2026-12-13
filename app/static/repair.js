@@ -264,7 +264,9 @@ function aiPanel() {
   } }, "請 AI 提出修正");
   return h("section", { class: "panel" }, h("h2", {}, "AI 修正"), ins,
     h("div", { class: "row" }, go, h("label", {}, useLog, " 一起看遊戲 log"),
-      h("span", { class: "muted" }, "AI 只會提出修改，你勾選並按套用之前不會動到程式碼。")), out);
+      h("span", { class: "muted" }, "AI 只會提出修改，你勾選並按套用之前不會動到程式碼。")),
+    S.cfg ? h("p", { class: "muted" }, `修復用模型：${S.cfg.repair_model || "未設定"}（推理：${({ default: "模型預設", off: "關閉", low: "低", medium: "中", high: "高" })[S.cfg.repair_reasoning] || S.cfg.repair_reasoning || "預設"}） `,
+      h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAISettings(); } }, "換模型")) : "", out);
 }
 
 function drawProposal(out) {

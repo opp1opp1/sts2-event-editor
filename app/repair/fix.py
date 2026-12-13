@@ -19,6 +19,8 @@ MAX_REQUEST_CHARS = 60000
 MAX_REQUESTS = 12        # one request per problem file (small files share one)
 PARALLEL = 3
 MAX_TOKENS = 8192
+HINT = ("可以在 .env 用 STS2_REPAIR_MODEL 讓修復這步改用不推理的模型，"
+        "或設 STS2_REPAIR_REASONING=off，存檔後重新啟動編輯器")
 
 SYSTEM = """You repair a Slay the Spire 2 mod (C#, Godot 4 .NET, usually Harmony and BaseLib) that broke after a game update.
 The source was decompiled from the mod's DLL with ILSpy, so names of locals may be odd; do not tidy or reformat.
@@ -216,7 +218,8 @@ def batches(files: list[str], sizes: dict[str, int]) -> list[list[str]]:
 async def _ask(st: dict, g: dict, group: list[str], instructions: str, first: bool) -> dict:
     prompt = build_prompt(st, g, group, instructions, first)
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
-    res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300, max_tokens=MAX_TOKENS)
+    res = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.2, timeout=300, max_tokens=MAX_TOKENS,
+                          model=settings.repair_model, reasoning=settings.repair_reasoning, hint=HINT)
     edits = check_edits(g["idx"].files, res.get("edits") or [], group)
     bad = [e for e in edits if e["error"]]
     if bad:   # one retry for edits whose find text did not match
@@ -226,7 +229,8 @@ async def _ask(st: dict, g: dict, group: list[str], instructions: str, first: bo
                  {"role": "user", "content": "These edits could not be applied:\n" + fb +
                   "\nReturn the full corrected JSON (all edits again), copying find text exactly."}]
         try:
-            res2 = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.1, timeout=300, max_tokens=MAX_TOKENS)
+            res2 = await chat_json(msgs, SCHEMA, "mod_fix", temperature=0.1, timeout=300, max_tokens=MAX_TOKENS,
+                          model=settings.repair_model, reasoning=settings.repair_reasoning, hint=HINT)
             edits2 = check_edits(g["idx"].files, res2.get("edits") or [], group)
             if sum(1 for e in edits2 if not e["error"]) >= sum(1 for e in edits if not e["error"]):
                 res, edits = res2, edits2

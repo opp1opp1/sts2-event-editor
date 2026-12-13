@@ -113,3 +113,18 @@ table.rtable { width: 100%; border-collapse: collapse; } .rtable th, .rtable td 
 .redit label { display: flex; color: var(--text); font-size: 13px; margin: 0; }
 pre.diff span.add { color: var(--ok); } pre.diff span.del { color: var(--danger); }
 textarea.rcode { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; line-height: 18px; white-space: pre; tab-size: 4; }
+
+/* AI settings */
+#aiForm fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; padding: 6px 10px 10px; }
+#aiForm legend { padding: 0 4px; font-weight: 600; }
+.aisf { display: grid; grid-template-columns: 7em 1fr; gap: 2px 10px; align-items: center; margin: 6px 0; }
+.aisf > small { grid-column: 2; }
+.aisf input:not([type=checkbox]), .aisf select { width: 100%; box-sizing: border-box; }
+.aisrow { margin: 0; flex-wrap: nowrap; }
+.aisrow input { flex: 1; min-width: 0; }
+.aispick { border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; }
+.aispick > input { width: 100%; box-sizing: border-box; margin: 6px 0; }
+#aisList { max-height: 46vh; overflow: auto; }
+.aistable td { vertical-align: top; }
+.tag { display: inline-block; font-size: 11px; padding: 0 6px; margin-right: 3px; border-radius: 8px; border: 1px solid var(--line); color: var(--ok); }
+.tag.warn { color: #e0b85a; }

@@ -68,15 +68,38 @@ def _content(data: dict) -> tuple[str, str]:
     return content or "", str(ch.get("finish_reason") or "")
 
 
+def reasoning_fields(level: str, base_url: str) -> dict:
+    """Request fields that set how hard a reasoning model thinks. "default" sends
+    nothing. OpenRouter takes {"reasoning": {...}}, OpenAI takes reasoning_effort;
+    other endpoints get the OpenRouter form, and if they reject it the request is
+    sent again without it."""
+    if level in ("", "default"):
+        return {}
+    host = httpx.URL(base_url).host if base_url.startswith("http") else ""
+    if host.endswith("api.openai.com"):
+        return {"reasoning_effort": "minimal" if level == "off" else level}
+    if level == "off":
+        return {"reasoning": {"enabled": False}}
+    return {"reasoning": {"effort": level}}
+
+
+_LOWER = {"default": "low", "high": "low", "medium": "low", "low": "off"}
+
+
 async def chat_json(messages: list[dict], schema: dict, schema_name: str = "result",
-                    temperature: float = 0.8, timeout: float = 180, max_tokens: int | None = None) -> dict:
+                    temperature: float = 0.8, timeout: float = 180, max_tokens: int | None = None,
+                    model: str | None = None, reasoning: str | None = None, hint: str = "") -> dict:
     """Ask for a JSON object. Tries json_schema, then json_object, then plain text.
     If the reply is cut off (finish_reason=length) it asks again with more room;
     if it is not valid JSON it asks once more with the parse error. Errors say
     what the model actually sent back."""
-    if not settings.ai_model:
+    model = model or settings.ai_model
+    if not model:
         raise AIError("尚未設定 STS2_AI_MODEL（例如在 .env 設定 OpenRouter 上支援看圖的模型）")
     url = f"{settings.ai_base_url}/chat/completions"
+    level = reasoning if reasoning is not None else settings.ai_reasoning
+    use_reasoning = True       # turned off if the endpoint rejects the field
+    tried_levels = [level]
     formats = [
         {"response_format": {"type": "json_schema",
                              "json_schema": {"name": schema_name, "schema": schema, "strict": False}}},
@@ -91,15 +114,23 @@ async def chat_json(messages: list[dict], schema: dict, schema_name: str = "resu
         fi = 0
         while fi < len(formats):
             extra = dict(formats[fi])
-            body = {"model": settings.ai_model, "messages": msgs, "temperature": temperature, **extra}
+            rfields = reasoning_fields(level, settings.ai_base_url) if use_reasoning else {}
+            body = {"model": model, "messages": msgs, "temperature": temperature, **extra, **rfields}
             if tokens:
                 body["max_tokens"] = tokens
             try:
                 resp = await cx.post(url, headers=_headers(settings.ai_api_key), json=body)
             except httpx.TimeoutException:
-                raise AIError(f"AI 端點超過 {int(timeout)} 秒沒有回應（模型 {settings.ai_model}）") from None
+                raise AIError(f"AI 端點超過 {int(timeout)} 秒沒有回應（模型 {model}）") from None
             except httpx.HTTPError as e:
                 raise AIError(f"連不到 AI 端點 {settings.ai_base_url}：{e}") from None
+            if resp.status_code in (400, 422) and rfields:
+                if level == "off":     # this model can't stop reasoning: ask for little instead
+                    level = "low"
+                    tried_levels.append("low（無法關閉）")
+                else:
+                    use_reasoning = False  # endpoint/model doesn't take the reasoning field
+                continue
             if resp.status_code in (400, 422) and tokens and "max_tokens" in resp.text.lower():
                 tokens = None          # endpoint rejects this max_tokens: let it choose
                 continue
@@ -118,6 +149,10 @@ async def chat_json(messages: list[dict], schema: dict, schema_name: str = "resu
                 return extract_json(content)
             except (AIError, ValueError) as e:
                 err = e
+            if finish == "length" and not content.strip() and use_reasoning and level in _LOWER:
+                level = _LOWER[level]  # all output went to thinking: think less and ask again
+                tried_levels.append(level)
+                continue
             if finish == "length" and not grew:
                 grew = True            # cut off: same request with more room
                 tokens = max(tokens or 4096, 8192) * 2
@@ -134,9 +169,12 @@ async def chat_json(messages: list[dict], schema: dict, schema_name: str = "resu
                 fi += 1                # empty reply: some models only answer without response_format
                 continue
             usage = data.get("usage") or {}
-            raise AIError(f"{err}。模型 {settings.ai_model}，finish_reason={finish or '無'}"
+            raise AIError(f"{err}。模型 {model}，finish_reason={finish or '無'}"
                           + (f"，輸出 {usage.get('completion_tokens')} tokens" if usage.get("completion_tokens") else "")
-                          + (f"。回覆開頭：{_preview(content)}" if content.strip() else "（回覆是空的，可能是推理模型把額度用完了）"))
+                          + (f"。回覆開頭：{_preview(content)}" if content.strip() else
+                             "（回覆是空的，可能是推理模型把額度用完了"
+                             + (f"；試過的推理強度：{' → '.join(tried_levels)}" if len(tried_levels) > 1 else "")
+                             + (f"；{hint}" if hint else "") + "）"))
     raise AIError(f"AI 端點拒絕了所有請求格式：{last}")
 
 

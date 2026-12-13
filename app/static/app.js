@@ -58,7 +58,7 @@ async function loadConfig() {
   if (S.cfg.ai_mock) { b.textContent = "AI：離線示範模式"; b.className = "badge mock"; }
   else if (!S.cfg.ai_model) { b.textContent = "AI：未設定模型"; b.className = "badge bad"; }
   else { b.textContent = `AI：${S.cfg.ai_model}${S.cfg.ai_key_set ? "" : "（無金鑰）"}`; b.className = "badge " + (S.cfg.ai_key_set ? "ok" : "bad"); }
-  b.title = S.cfg.ai_base_url;
+  b.title = S.cfg.ai_base_url + "（按一下打開 AI 設定）";
 }
 async function loadProjects(selectKey) {
   const list = await api("/api/projects");

@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import images, importers, storage, updater
+from . import images, importers, settings_api, storage, updater
 from .ai import art as art_mod
 from .ai.client import AIError
 from .ai.generator import generate, image_api_ready
@@ -369,6 +369,7 @@ def export(key: str) -> Response:
 _jobs: dict[str, brunner.BuildJob] = {}
 repair_api.bind_jobs(_jobs)
 app.include_router(repair_api.router)
+app.include_router(settings_api.router)
 
 
 class BuildSettings(BaseModel):

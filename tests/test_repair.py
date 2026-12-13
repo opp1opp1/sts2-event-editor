@@ -163,7 +163,7 @@ def test_chat_json_robust():
     from app.ai import client as aic
     real = httpx.AsyncClient
 
-    def run(replies):
+    def run(replies, **kw):
         sent = []
 
         def handler(req):
@@ -176,7 +176,7 @@ def test_chat_json_robust():
 
         aic.httpx.AsyncClient = lambda timeout=None: real(transport=httpx.MockTransport(handler))
         try:
-            return asyncio.run(aic.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, max_tokens=4096)), sent
+            return asyncio.run(aic.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, max_tokens=4096, **kw)), sent
         except aic.AIError as e:
             return e, sent
         finally:
@@ -197,6 +197,18 @@ def test_chat_json_robust():
     assert isinstance(r, aic.AIError) and "rate limited" in str(r)
     r, sent = run([(502, "upstream exploded")])
     assert isinstance(r, aic.AIError) and "502" in str(r) and "upstream exploded" in str(r)
+    # reasoning model that spends everything on thinking: lower the effort, then turn it off
+    r, sent = run([msg("", "length"), msg("", "length"), msg('{"ok": 2}')], reasoning="default", model="deep/thinker")
+    assert r == {"ok": 2}, r
+    assert "reasoning" not in sent[0] and sent[1]["reasoning"] == {"effort": "low"} and sent[2]["reasoning"] == {"enabled": False}
+    assert all(b["model"] == "deep/thinker" for b in sent)
+    r, sent = run([msg("", "length")], reasoning="low", hint="換模型")
+    assert isinstance(r, aic.AIError) and "low → off" in str(r) and "換模型" in str(r), r
+    # endpoint that rejects the field: off -> low -> dropped
+    r, sent = run([(400, "unknown field reasoning"), (400, "unknown field reasoning"), msg('{"ok": 3}')], reasoning="off")
+    assert r == {"ok": 3} and sent[1]["reasoning"] == {"effort": "low"} and "reasoning" not in sent[2], sent
+    assert aic.reasoning_fields("low", "https://api.openai.com/v1") == {"reasoning_effort": "low"}
+    assert aic.reasoning_fields("default", "https://openrouter.ai/api/v1") == {}
     print("ok test_chat_json_robust")
 
 
@@ -281,7 +293,7 @@ def test_end_to_end():
     # AI (faked): first answer has one bad find -> the retry fixes it
     seen = []
 
-    async def fake_chat(messages, schema, schema_name="", temperature=0.8, timeout=180, max_tokens=None):
+    async def fake_chat(messages, schema, schema_name="", temperature=0.8, timeout=180, max_tokens=None, **kw):
         assert max_tokens and max_tokens >= 4096
         seen.append(messages)
         prompt = messages[1]["content"]
