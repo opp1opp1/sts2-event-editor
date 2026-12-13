@@ -13,7 +13,7 @@ from ..ai.client import AIError
 from ..build import detect as bdetect
 from ..build import runner as brunner
 from ..config import settings
-from . import analyze, art, disable, fix, logs, metadata, triage, workspace
+from . import analyze, art, contents, disable, fix, logs, metadata, triage, workspace
 
 router = APIRouter(prefix="/api/repair", tags=["repair"])
 JOBS: dict[str, brunner.BuildJob] = {}
@@ -431,6 +431,48 @@ def apply(wid: str, body: ApplyRequest) -> dict:
         raise HTTPException(400, str(e)) from None
 
 
+# ----------------------------------------------------------------- contents
+
+@router.get("/workspaces/{wid}/contents")
+def get_contents(wid: str) -> dict:
+    """Cards, relics, events, powers and potions recognized in the decompiled code and
+    the pck's localization, with their editable numbers, text and matching pictures;
+    other model classes (maps, rest-site options, ancients, ...) by name only."""
+    d = _ws(wid)
+    return contents.scan(d, workspace.load_state(d))
+
+
+class ContentSave(BaseModel):
+    item: str = Field(..., description="item id from /contents, e.g. card:IronHeart")
+    numbers: dict[str, str] = Field(default_factory=dict, description="number key -> new value (edits the C# source)")
+    text: dict[str, dict[str, str]] = Field(default_factory=dict, description="lang -> {field: text} (goes into the pck)")
+
+
+@router.post("/workspaces/{wid}/contents/save")
+def save_contents(wid: str, body: ContentSave) -> dict:
+    """Numbers change the source (compile and install afterwards); text is written into
+    the rebuilt pck on install (no compile needed for text alone)."""
+    d = _ws(wid)
+    _busy(wid)
+    try:
+        return contents.save(d, body.item, body.numbers, body.text)
+    except (contents.ContentError, workspace.RepairError) as e:
+        raise HTTPException(400, str(e)) from None
+
+
+class ContentItem(BaseModel):
+    item: str
+
+
+@router.post("/workspaces/{wid}/contents/reset-text")
+def reset_contents_text(wid: str, body: ContentItem) -> dict:
+    d = _ws(wid)
+    try:
+        return contents.reset_text(d, body.item)
+    except contents.ContentError as e:
+        raise HTTPException(400, str(e)) from None
+
+
 # ----------------------------------------------------------------- pictures
 
 @router.get("/workspaces/{wid}/images")
@@ -441,16 +483,20 @@ def images(wid: str) -> dict:
 
 
 @router.get("/workspaces/{wid}/images/preview")
-def image_preview(wid: str, id: str, which: str = "current", max: int = 0) -> Response:
-    """PNG of one picture: `current` = the replacement if there is one, `original` = as in the mod."""
+def image_preview(wid: str, id: str, which: str = "current", max: int = 0, v: str = "") -> Response:
+    """One picture: `current` = the replacement if there is one, `original` = as in the mod.
+    `max` > 0 gives a cached WebP thumbnail, 0 the full-size PNG. With `v` (the
+    item's `v` from /images, which changes with the picture) the browser may keep it."""
     d = _ws(wid)
     try:
-        png = art.preview_png(d, workspace.load_state(d), id, which, max)
+        out = art.preview(d, workspace.load_state(d), id, which, max)
     except art.ArtError as e:
         raise HTTPException(404, str(e)) from None
-    if png is None:
+    if out is None:
         raise HTTPException(415, "這張圖是顯示卡壓縮格式，這裡沒辦法預覽（換圖還是可以）")
-    return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+    data, mt = out
+    cc = "private, max-age=31536000, immutable" if v else "no-cache"
+    return Response(data, media_type=mt, headers={"Cache-Control": cc})
 
 
 @router.post("/workspaces/{wid}/images/replace")

@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import os
+import threading
 import re
 import struct
 import time
@@ -142,7 +145,56 @@ def _source_name(ctex: str) -> str:
     return CTEX_HASH_RE.sub("", base) or base
 
 
-def list_images(pck_path: Path) -> list[dict]:
+# Listing a pck decodes one variant of every texture (to know which can be
+# previewed), so it is cached per pck file (path + mtime + size): in memory,
+# and on disk in the workspace's cache/ when a cache folder is given.
+_LIST_CACHE: dict[tuple, list[dict]] = {}
+_LOCK = threading.Lock()
+LIST_CACHE_VER = 1
+
+
+def pck_stamp(pck_path: Path) -> str:
+    """Changes whenever the pck file does."""
+    s = pck_path.stat()
+    return f"{s.st_mtime_ns:x}{s.st_size:x}"
+
+
+def list_images(pck_path: Path, cache_dir: Optional[Path] = None) -> list[dict]:
+    """Every picture in the pck (cached; see _list_images). Returns fresh dicts."""
+    stamp = pck_stamp(pck_path)
+    key = (str(pck_path.resolve()), stamp)
+    with _LOCK:
+        hit = _LIST_CACHE.get(key)
+    disk = cache_dir / f"images-{LIST_CACHE_VER}-{stamp}.json" if cache_dir else None
+    if hit is None and disk and disk.is_file():
+        try:
+            hit = json.loads(disk.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            hit = None
+    if hit is None:
+        hit = _list_images(pck_path)
+        if disk:
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                for old in cache_dir.glob("images-*.json"):
+                    old.unlink(missing_ok=True)
+                _atomic_write(disk, json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            except OSError:
+                pass
+    with _LOCK:
+        if len(_LIST_CACHE) > 32:
+            _LIST_CACHE.clear()
+        _LIST_CACHE[key] = hit
+    return [dict(x, targets=list(x["targets"])) for x in hit]
+
+
+def _atomic_write(p: Path, data: bytes) -> None:
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, p)
+
+
+def _list_images(pck_path: Path) -> list[dict]:
     """Every picture in the pck: imported textures (via their .import remap),
     stray .ctex files, and raw image files kept as they are."""
     pack = pckmod.read_pack(pck_path)
@@ -269,6 +321,19 @@ def art_dir(d: Path) -> Path:
     return d / "art"
 
 
+def cache_dir(d: Path) -> Path:
+    return d / "cache"
+
+
+def thumb_version(d: Path, st: dict, item_id: str) -> str:
+    """Goes into preview URLs so the browser can keep a thumbnail until the
+    picture (the mod's pck or the replacement) changes."""
+    pck = ws_pck(d, st)
+    c = (st.get("art") or {}).get(item_id)
+    rep = f"r{int(c.get('updated', 0) * 1000):x}" if c and (d / c["file"]).is_file() else ""
+    return (pck_stamp(pck) if pck else "nopck") + rep
+
+
 def _key(item_id: str) -> str:
     return hashlib.sha1(item_id.encode("utf-8")).hexdigest()[:16]
 
@@ -278,7 +343,7 @@ def ws_images(d: Path, st: dict) -> dict:
     if not pck:
         return {"pck": "", "images": [], "message": "這個模組沒有 pck，沒有圖片可以換。"}
     try:
-        items = list_images(pck)
+        items = list_images(pck, cache_dir(d))
     except pckmod.PckError as e:
         return {"pck": pck.name, "images": [], "message": f"讀不了這個 pck：{e}"}
     changed = st.get("art") or {}
@@ -288,6 +353,7 @@ def ws_images(d: Path, st: dict) -> dict:
         it["replaced"] = bool(c and (d / c["file"]).is_file())
         if it["replaced"]:
             it["replaced_at"] = c.get("updated", 0)
+        it["v"] = thumb_version(d, st, it["id"])
     return {"pck": pck.name, "images": items, "message": ""}
 
 
@@ -295,13 +361,55 @@ def find_item(d: Path, st: dict, item_id: str) -> tuple[Path, dict]:
     pck = ws_pck(d, st)
     if not pck:
         raise ArtError("這個模組沒有 pck")
-    for it in list_images(pck):
+    for it in list_images(pck, cache_dir(d)):
         if it["id"] == item_id:
             return pck, it
     raise ArtError(f"pck 裡沒有 {item_id}")
 
 
+def preview(d: Path, st: dict, item_id: str, which: str = "current", max_side: int = 0) -> Optional[tuple[bytes, str]]:
+    """(bytes, media type) of one picture. Thumbnails (max_side > 0) are WebP
+    and kept in the workspace's cache/thumbs until the picture changes; the
+    full-size view stays PNG."""
+    which = "original" if which == "original" else "current"
+    max_side = max(16, min(int(max_side), 1024)) if max_side and max_side > 0 else 0
+    if not max_side:
+        png = preview_png(d, st, item_id, which, 0)
+        return (png, "image/png") if png is not None else None
+    tdir = cache_dir(d) / "thumbs"
+    v = thumb_version(d, st, item_id) if which == "current" else (pck_stamp(ws_pck(d, st)) if ws_pck(d, st) else "nopck")
+    stem = f"{_key(item_id)}-{which}-{max_side}"
+    f = tdir / f"{stem}-{v}.webp"
+    if f.is_file():
+        return f.read_bytes(), "image/webp"
+    img = _preview_image(d, st, item_id, which, max_side)
+    if img is None:
+        return None
+    buf = io.BytesIO()
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA")
+    img.save(buf, "WEBP", quality=88, method=4)
+    data = buf.getvalue()
+    try:
+        tdir.mkdir(parents=True, exist_ok=True)
+        for old in tdir.glob(stem + "-*.webp"):
+            old.unlink(missing_ok=True)
+        _atomic_write(f, data)
+    except OSError:
+        pass
+    return data, "image/webp"
+
+
 def preview_png(d: Path, st: dict, item_id: str, which: str = "current", max_side: int = 0) -> Optional[bytes]:
+    img = _preview_image(d, st, item_id, which, max_side)
+    if img is None:
+        return None
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _preview_image(d: Path, st: dict, item_id: str, which: str, max_side: int) -> Optional[Image.Image]:
     pck, it = find_item(d, st, item_id)
     img = None
     c = (st.get("art") or {}).get(item_id)
@@ -315,9 +423,7 @@ def preview_png(d: Path, st: dict, item_id: str, which: str = "current", max_sid
     if max_side and max(img.size) > max_side:
         img = img.copy()
         img.thumbnail((max_side, max_side))
-    buf = io.BytesIO()
-    img.save(buf, "PNG")
-    return buf.getvalue()
+    return img
 
 
 def replace_image(d: Path, st: dict, item_id: str, data: bytes, fit: str = "cover") -> dict:
@@ -353,26 +459,34 @@ def reset_image(d: Path, st: dict, item_id: str) -> dict:
 
 
 def build_pck(d: Path, st: dict) -> Optional[Path]:
-    """The mod's pck with the replaced pictures, in the workspace; None if no picture changed."""
+    """The mod's pck with the replaced pictures and edited text, in the workspace;
+    None if nothing in the pck changed."""
+    from . import contents   # late import: contents imports workspace and this module
     changed = {k: v for k, v in (st.get("art") or {}).items() if (d / v["file"]).is_file()}
-    if not changed:
+    texts = {p: kv for p, kv in (st.get("text") or {}).items() if kv}
+    if not changed and not texts:
         return None
     pck = ws_pck(d, st)
     if not pck:
-        raise ArtError("換過圖，但找不到原本的 pck 備份")
-    items = {it["id"]: it for it in list_images(pck)}
+        raise ArtError("改過圖或文字，但找不到原本的 pck 備份")
     repl: dict[str, bytes] = {}
-    missing = []
-    for item_id, c in changed.items():
-        it = items.get(item_id)
-        if not it:
-            missing.append(item_id)
-            continue
-        img = Image.open(d / c["file"])
-        img.load()
-        repl.update(encode_for(pck, it, img))
-    if missing:
-        raise ArtError("pck 裡已經沒有這些圖（模組可能更新過）：" + "、".join(missing))
+    if changed:
+        items = {it["id"]: it for it in list_images(pck, cache_dir(d))}
+        missing = []
+        for item_id, c in changed.items():
+            it = items.get(item_id)
+            if not it:
+                missing.append(item_id)
+                continue
+            img = Image.open(d / c["file"])
+            img.load()
+            repl.update(encode_for(pck, it, img))
+        if missing:
+            raise ArtError("pck 裡已經沒有這些圖（模組可能更新過）：" + "、".join(missing))
+    try:
+        repl.update(contents.text_replacements(d, st, pck))
+    except (contents.ContentError, ValueError) as e:
+        raise ArtError(str(e)) from e
     out = d / "out_art" / pck.name
     pckmod.write_pack(pck, out, repl)
     return out
@@ -380,4 +494,5 @@ def build_pck(d: Path, st: dict) -> Optional[Path]:
 
 def summary(st: dict) -> str:
     n = len(st.get("art") or {})
-    return f"換了 {n} 張圖" if n else ""
+    t = sum(len(v) for v in (st.get("text") or {}).values())
+    return "、".join(x for x in (f"換了 {n} 張圖" if n else "", f"改了 {t} 段文字" if t else "") if x)

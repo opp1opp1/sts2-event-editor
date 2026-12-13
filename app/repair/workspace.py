@@ -586,6 +586,9 @@ def _carry_over(d: Path, st: dict, job: brunner.BuildJob) -> None:
     if prev.get("art"):
         st["art"] = prev["art"]
         job.log(f"保留之前換過的 {len(prev['art'])} 張圖。")
+    if prev.get("text"):
+        st["text"] = prev["text"]
+        job.log(f"保留之前改過的 {sum(len(v) for v in prev['text'].values())} 段文字。")
 
 
 def _import_art_only(job: brunner.BuildJob, d: Path, mod: dict) -> None:
@@ -805,11 +808,11 @@ def install_art(d: Path, env: dict) -> dict:
     if st.get("code", True) and st.get("dll_name") and code_changed(d):
         built = fresh_build(d, st)
         if not built:
-            raise RepairError("程式碼也改過，但還沒編譯成功。請按「編譯並安裝到遊戲」，新的圖會一起裝上。")
+            raise RepairError("程式碼也改過，但還沒編譯成功。請按「編譯並安裝到遊戲」，新的圖和文字會一起裝上。")
     log = _Log()
     new_pck = _art_pck(d, st, log)
     if not new_pck and not built:
-        raise RepairError("沒有換過任何圖，也沒有改過程式，不需要安裝。")
+        raise RepairError("沒有換過圖或文字，也沒有改過程式，不需要安裝。")
     dst = installed_dst(st, env)
     install_copy(d, st, built, dst, log, new_pck)
     st["installed_to"] = str(dst)

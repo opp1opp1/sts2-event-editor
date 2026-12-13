@@ -58,13 +58,68 @@ def _norm_name(raw: bytes) -> str:
     return name if name.startswith("res://") else "res://" + name
 
 
+class _FileView:
+    """Just enough of bytes (find / unpack_from / slicing) over an open file,
+    so the directory can be read without loading the whole pck."""
+    def __init__(self, f):
+        self.f = f
+
+    def unpack_from(self, fmt: str, o: int):
+        n = struct.calcsize(fmt)
+        self.f.seek(o)
+        b = self.f.read(n)
+        if len(b) < n:
+            raise PckError("pck is truncated")
+        return struct.unpack(fmt, b)
+
+    def read(self, o: int, n: int) -> bytes:
+        self.f.seek(o)
+        return self.f.read(n)
+
+
+class _BytesView:
+    def __init__(self, data: bytes):
+        self.data = data
+
+    def unpack_from(self, fmt: str, o: int):
+        try:
+            return struct.unpack_from(fmt, self.data, o)
+        except struct.error:
+            raise PckError("pck is truncated") from None
+
+    def read(self, o: int, n: int) -> bytes:
+        return self.data[o:o + n]
+
+
+_PACK_CACHE: dict[tuple, Pack] = {}
+
+
 def read_pack(path: Path) -> Pack:
-    data = path.read_bytes()
-    start = data.find(b"GDPC")
-    if start < 0:
-        raise PckError("not a Godot pck")
+    """The pck's header and directory. Cached per file (path, mtime, size);
+    treat the result as read-only."""
+    st = path.stat()
+    key = (str(Path(path).resolve()), st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _PACK_CACHE.get(key)
+    if hit is not None:
+        return hit
+    with path.open("rb") as f:
+        if f.read(4) == b"GDPC":   # a standalone pck: read only the directory
+            pack = _parse(_FileView(f), 0)
+        else:                      # embedded in an executable: find it
+            data = path.read_bytes()
+            start = data.find(b"GDPC")
+            if start < 0:
+                raise PckError("not a Godot pck")
+            pack = _parse(_BytesView(data), start)
+    if len(_PACK_CACHE) > 64:
+        _PACK_CACHE.clear()
+    _PACK_CACHE[key] = pack
+    return pack
+
+
+def _parse(v, start: int) -> Pack:
     o = start + 4
-    version, maj, mnr, pat, flags = struct.unpack_from("<IIIII", data, o)
+    version, maj, mnr, pat, flags = v.unpack_from("<IIIII", o)
     o += 20
     if version < 2:
         raise PckError(f"pck format v{version} (Godot 3) not supported")
@@ -74,27 +129,27 @@ def read_pack(path: Path) -> Pack:
         raise PckError("encrypted pck not supported")
     if flags & FLAG_SPARSE_BUNDLE:
         raise PckError("sparse-bundle pck not supported")
-    file_base = struct.unpack_from("<Q", data, o)[0]
+    file_base = v.unpack_from("<Q", o)[0]
     o += 8
     if version == 3 or flags & FLAG_REL_FILEBASE:
         file_base += start
     if version == 3:
-        o = start + struct.unpack_from("<Q", data, o)[0]
+        o = start + v.unpack_from("<Q", o)[0]
     else:
         o += 16 * 4
-    count = struct.unpack_from("<I", data, o)[0]
+    count = v.unpack_from("<I", o)[0]
     o += 4
     pack = Pack(start, version, (maj, mnr, pat), flags)
     for _ in range(count):
-        ln = struct.unpack_from("<I", data, o)[0]
+        ln = v.unpack_from("<I", o)[0]
         o += 4
-        raw = data[o:o + ln]
+        raw = v.read(o, ln)
         o += ln
-        off, size = struct.unpack_from("<QQ", data, o)
+        off, size = v.unpack_from("<QQ", o)
         o += 16
-        md5 = data[o:o + 16]
+        md5 = v.read(o, 16)
         o += 16
-        fl = struct.unpack_from("<I", data, o)[0]
+        fl = v.unpack_from("<I", o)[0]
         o += 4
         pack.entries.append(Entry(raw.rstrip(b"\0"), _norm_name(raw), file_base + off, size, md5, fl))
     return pack

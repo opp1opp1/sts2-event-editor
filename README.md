@@ -123,6 +123,12 @@ curl -s        $B/repair/workspaces/SomeMod/images
 curl -s -X POST $B/repair/workspaces/SomeMod/images/replace -F id=res://SomeMod/art/relic.png -F fit=cover -F file=@new.png
 curl -s -X POST $B/repair/workspaces/SomeMod/images/reset -H 'Content-Type: application/json' -d '{"id":"res://SomeMod/art/relic.png"}'
 curl -s -X POST $B/repair/workspaces/SomeMod/install-art
+# 模組內容：認出的卡片、遺物、事件、能力、藥水；逐項改數字（改程式碼）和文字（寫進 pck）
+curl -s        $B/repair/workspaces/SomeMod/contents
+curl -s -X POST $B/repair/workspaces/SomeMod/contents/save -H 'Content-Type: application/json' -d '{"item":"card:IronHeart","numbers":{"var0":"8"},"text":{"zht":{"title":"鐵心"}}}'
+curl -s -X POST $B/repair/workspaces/SomeMod/contents/reset-text -H 'Content-Type: application/json' -d '{"item":"card:IronHeart"}'
+# 縮圖：max>0 給快取過的 WebP；帶 /images 回傳的 v，瀏覽器就會留著
+curl -s "$B/repair/workspaces/SomeMod/images/preview?id=res://SomeMod/art/relic.png&max=240&v=<v>" -o thumb.webp
 ```
 
 `generate` 加 `"save": false` 可以只看結果不存檔。設定 `STS2_EDITOR_TOKEN` 後每個請求都要帶 `Authorization: Bearer <token>`。
@@ -163,18 +169,36 @@ curl -s -X POST $B/repair/workspaces/SomeMod/install-art
 
 - **我做的模組**：用這個編輯器建的或匯入的專案，打開就是事件編輯器。
 - **遊戲裡裝的模組**：創意工坊和 `mods` 資料夾裡的模組。第一次打開會先備份原檔、把 dll 反編譯成 C#（只有 `pck` 沒有 dll 的模組只複製圖片，不需要 .NET）。打開後可以：
+  - **模組內容**：像自己的模組一樣，列出這個模組的卡片、遺物、事件、能力、藥水，可以分類、搜尋，展開一項就能改。詳見下面「模組內容」。
   - **照描述修改**：例如「痛擊護符太強，傷害減半」。編輯器會用描述裡的名字去 `pck` 裡的翻譯檔找出是哪張卡、哪個遺物，再對到程式檔（找不到時請 AI 從檔案大綱挑，最多送 6 個檔），請 AI 只回傳「找這段、換成那段」的修改，你勾選後才寫入。
   - **修復 BUG**：下面「修復別人的模組」那套流程。
   - **換圖**：列出 `pck` 裡的圖片，上傳新圖會縮放成原本的尺寸（填滿裁切／完整放進去／拉伸），再重新打包 `pck`。原本的 `pck` 不會改，新的寫在工作資料夾。
-  - **安裝**：改過程式就「編譯並安裝到遊戲」（新圖一起裝）；只換圖可以按「只裝新圖（不編譯）」。安裝方式和還原跟下面第 5、6 步一樣，創意工坊的原檔不會動。
+  - **安裝**：改過程式（包括在「模組內容」改數字）就「編譯並安裝到遊戲」（新圖和文字一起裝）；只換圖或改文字可以按「只裝新圖和文字（不編譯）」。安裝方式和還原跟下面第 5、6 步一樣，創意工坊的原檔不會動。
 
 換圖的限制：
 
 - 加密的 `pck` 不支援（讀不到目錄會直接說）。
 - 用顯示卡壓縮格式（DXT、BPTC、ETC2 等）存的圖，有些無法預覽，但一樣可以換。
 - 新圖一律存成無損 PNG 格式的貼圖，檔案可能比原本大，畫質不會變差。有 mipmap 的圖會一起重做。
-- 卡片、遺物的文字在 `pck` 的翻譯檔裡，目前不會改；AI 修改數值時改的是程式。數值如果寫在翻譯檔或場景裡，AI 會在「沒處理的地方」說明。
+- 卡片、遺物的文字可以在「模組內容」改，寫進 `pck` 的翻譯檔；AI 修改數值時改的是程式。數值如果寫在場景裡，AI 會在「沒處理的地方」說明。
+- 預覽縮圖第一次要解碼，之後存在工作資料夾的 `cache/`，瀏覽器也會留著，圖換掉或模組更新才重做。清單只在捲到附近時才載入，一次最多 4 張。
 - 只在合成的 `pck` 和照 Godot 4.5 原始碼寫的測試上驗證過，還沒在真的遊戲裡看過換好的圖。
+
+### 模組內容
+
+打開遊戲裡裝的模組後，「模組內容」會從反編譯出來的程式和 `pck` 的翻譯檔認出：
+
+- **卡片、遺物、事件、能力、藥水**：類別繼承自遊戲的 `CardModel`、`RelicModel`、`EventModel`、`PowerModel`、`PotionModel`（直接繼承，或經過 BaseLib 的 `CustomCardModel` 之類、模組自己的抽象類別都可以）。名稱和說明從 `pck` 的 `localization/<語言>/cards.json` 等檔案用 BaseLib 的 ID（`前綴-大寫底線名`）對上，圖片用名字對上。
+- **能改的數字**：程式裡寫死的值，例如卡片費用、`new DamageVar(12m, …)`、`new PowerVar<StrengthPower>(2m)`、`new DynamicVar("Gold", 15m)`、`UpgradeValueBy(4m)`、`EnergyCost.UpgradeBy(-1)`。改完要編譯。
+- **能改的文字**：每種語言的名稱、說明、風味文字、事件的頁面和選項。說明裡的 `{Damage}` 之類是遊戲代入數字的位置，改數字後會跟著變。文字和換的圖一起寫進新的 `pck`，不用編譯。
+- **只有文字的項目**：`pck` 翻譯檔裡有、程式裡對不上的卡片或遺物（例如只有 pck 沒有 dll 的模組），只能改文字。
+
+認不出來或沒有表單的：
+
+- 新地圖、新營火選項、新先古之民、新角色、怪物等其他新系統：類別名稱結尾是 `Model` 的會列在「其他」，按「用 AI 改這個」會預先選好那個程式檔，再用描述請 AI 改。完全不是遊戲模型的（例如 Harmony 修補）不會列出，一樣用下面的「照描述修改」。
+- 算出來的數值（例如「每有一張牌加 2」寫在效果程式裡）和效果本身：表單只列寫死的數字，效果要用 AI 改。
+- 翻譯放在 `.translation`、`.csv` 或程式裡寫死的文字：不會出現在文字欄位。
+- 混淆過、名稱被改掉的模組：類別和翻譯對不上，多半只會看到「只有文字」的項目。
 
 ## 修復別人的模組
 
@@ -242,7 +266,8 @@ python3 tests/test_update.py # 檢查更新：zip 版、git 版、手改檔案�
 python3 tests/test_repair.py # 修復別人的模組：假遊戲改版 → log → 反編譯 → AI 修正 → 編譯安裝 → 還原
 python3 tests/test_settings.py # AI 設定頁：寫 .env 保留註解、立即生效、金鑰不回傳、擋其他網站、模型清單
 python3 tests/test_triage.py  # 該修哪個模組：症狀排序、影響程度、從真的 dll 讀 Harmony 修補追兇手、停用與恢復
-python3 tests/test_art.py     # 換圖和照描述修改：pck v2/v3 重新打包、貼圖編解碼、只有 pck 的模組、找出要改的程式檔
+python3 tests/test_art.py     # 換圖和照描述修改：pck v2/v3 重新打包、貼圖編解碼、只有 pck 的模組、找出要改的程式檔、縮圖快取
+python3 tests/test_contents.py # 模組內容：從反編譯程式和 pck 翻譯認出卡片／遺物／事件、改數字和文字、寫回 pck；有 dotnet 和 ilspycmd 時用真的反編譯結果測
 ```
 
 都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。`test_repair.py` 會用真的 dotnet 和 ilspycmd 編譯一個假的 sts2.dll（v1、v2 兩版）和一個用 v1 編譯的模組；沒有這兩個工具時跳過完整流程那段。
@@ -251,6 +276,7 @@ python3 tests/test_art.py     # 換圖和照描述修改：pck v2/v3 重新打�
 
 - 沒有在真的遊戲裡編譯、跑過（這台機器沒有遊戲和 .NET）。一鍵編譯的流程是用模擬的 dotnet／Godot 測的；第一次在你的電腦按下去，可能還要依錯誤調整（例如 Godot 匯出需要的設定、`UNVERIFIED` 的呼叫）。
 - 換圖產生的貼圖和 `pck` 只照 Godot 4.5 的原始碼和自己做的測試檔驗證過，沒有在真的遊戲裡載入過。
+- 「模組內容」的辨識是用自己寫的 BaseLib 風格測試模組（真的編譯再用 ilspycmd 反編譯）驗證的，還沒對真的別人的模組跑過；寫法不同的模組可能有項目或數字認不出來。
 - 「修復別人的模組」是用假的遊戲 dll 和自己寫的測試模組在 Linux、.NET 8 上測的，還沒對真的遊戲、真的 BaseLib、Windows 跑過。
 - 推理程度的參數和「AI 設定」的模型清單是照 OpenRouter 的文件和回應格式做的，用模擬的回應測過，沒有用真的金鑰跑過推理模型。
 - 移除／升級卡片的選擇介面、戰鬥事件、限定章節的寫法還沒有可靠範例。

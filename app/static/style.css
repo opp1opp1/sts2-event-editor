@@ -148,3 +148,19 @@ button.pick { font-weight: 600; min-width: 180px; text-align: left; }
 .imgcard .noprev { height: 120px; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 4px; padding: 6px; }
 .imgcard figcaption strong { display: block; word-break: break-all; }
 .imgcard .small { font-size: 11px; }
+
+/* 模組內容 */
+.okbox { border: 1px solid #2f5a34; background: #13261a; color: #8fd19a; border-radius: 8px; padding: 8px 10px; }
+.ctlist { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ctitem { border: 1px solid var(--line, #333); border-radius: 8px; padding: 6px 10px; }
+.ctitem > summary { display: flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; }
+.ctitem > summary::-webkit-details-marker { display: none; }
+.ctthumb { width: 48px; height: 48px; object-fit: contain; flex: none; border-radius: 4px; background: #0002; display: inline-block; }
+.ctname { flex: 1; min-width: 0; }
+.ctform { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ctnums { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.ctnums label { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.ctlang { border-left: 3px solid var(--line, #333); padding-left: 8px; display: flex; flex-direction: column; gap: 4px; }
+.ctfield { display: grid; grid-template-columns: 7em 1fr; gap: 6px; align-items: start; font-size: 13px; }
+.ctfield textarea { width: 100%; }
+.ctfield.changed span { color: var(--accent); }

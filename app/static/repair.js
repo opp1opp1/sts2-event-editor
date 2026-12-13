@@ -274,17 +274,22 @@ function installedNote(w) {
 }
 
 async function openWorkspace(wid) {
+  const prevId = R.ws && R.ws.id;
   const main = h("div", { class: "rmain" }, h("span", { class: "spin" }), " 讀取工作區…");
   let side = shell(main, "模組");
   try { R.ws = await rq(`/workspaces/${wid}`); } catch (e) { main.textContent = detail(e); return; }
   R.prop = null;
+  if (prevId !== wid) { R.ctOpen = ""; R.ctKind = ""; R.ctQuery = ""; }
+  R.aiFiles = [];
   const w = R.ws, m = w.mod, code = w.code !== false;
   side = shell(main, "模組：" + (m.name || m.id));
   const artCount = Object.keys(w.art || {}).length;
+  const textCount = Object.values(w.text || {}).reduce((a, v) => a + Object.keys(v).length, 0);
   side.append(h("button", { class: "small", onclick: refreshHome }, "← 遊戲 log"),
     h("h4", {}, m.name || m.id), h("div", { class: "muted" }, `${m.id} · ${m.version || ""} · ${SRC_TXT[m.source] || m.source}${m.author ? " · " + m.author : ""}`),
     h("div", { class: "row" }, h("span", { class: "tag" + (w.status === "broken" ? " warn" : "") }, ST_TXT[w.status] || w.status),
-      artCount ? h("span", { class: "tag" }, `換了 ${artCount} 張圖`) : null),
+      artCount ? h("span", { class: "tag" }, `換了 ${artCount} 張圖`) : null,
+      textCount ? h("span", { class: "tag" }, `改了 ${textCount} 段文字`) : null),
     w.installed_to && (w.installed_now || {}).state !== "other" ? h("p", { class: "muted" }, "你的版本裝在：" + w.installed_to) : "",
     code ? h("h4", {}, "程式碼") : h("p", { class: "muted" }, "這個模組沒有 dll，只有資源，可以換圖。"),
     code ? h("ul", { class: "rlist files" }, w.files.map((f) => h("li", { class: R.file && R.file.path === f.path ? "sel" : "", onclick: () => openFile(f.path) },
@@ -294,7 +299,7 @@ async function openWorkspace(wid) {
   const bar = h("div", { class: "row" },
     code ? h("button", { onclick: () => build(false) }, "編譯檢查") : null,
     code ? h("button", { class: "primary", onclick: () => build(true) }, "編譯並安裝到遊戲") : null,
-    artCount && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖裝進遊戲" }, code ? "只裝新圖（不編譯）" : "安裝到遊戲") : null,
+    (artCount || textCount) && (!code || !codeChanged) ? h("button", { class: code ? "" : "primary", onclick: installArt, title: "不用編譯，只把換好的圖和改好的文字裝進遊戲" }, code ? "只裝新圖和文字（不編譯）" : "安裝到遊戲") : null,
     w.installed_to && ["ours", "unknown", undefined].includes((w.installed_now || {}).state) ? h("button", { onclick: restore }, "還原原版") : null,
     code ? h("button", { onclick: () => importMod(m.id) }, "重新反編譯") : null,
     h("span", { class: "grow" }),
@@ -305,6 +310,7 @@ async function openWorkspace(wid) {
   const jobHost = h("div");
   R.jobHost = jobHost;
   main.append(bar, installedNote(w), jobHost);
+  main.append(contentsPanel());
   if (code) main.append(aiPanel());
   main.append(artPanel());
   if (code) {
@@ -329,10 +335,39 @@ async function installArt() {
 // ------------------------------------------------------------- pictures
 const FIT_TXT = { cover: "填滿（多的裁掉）", contain: "完整放入（空白透明）", stretch: "拉伸成原尺寸" };
 
-function previewUrl(id, which, max) {
-  const q = new URLSearchParams({ id, which: which || "current", max: String(max || 0), t: String(Date.now()) });
+// v comes from /images and changes whenever the picture does, so the browser
+// keeps thumbnails until then; without it the server says no-cache.
+function previewUrl(id, which, max, v) {
+  const q = new URLSearchParams({ id, which: which || "current", max: String(max || 0) });
+  if (v) q.set("v", v);
   if (token()) q.set("token", token());
   return `/api/repair/workspaces/${R.ws.id}/images/preview?${q}`;
+}
+
+// Thumbnails load when they come near the screen, a few at a time, so a mod
+// with hundreds of pictures doesn't fire hundreds of requests at once.
+const IMGQ = { active: 0, max: 4, waiting: [] };
+function pumpImgs() {
+  while (IMGQ.active < IMGQ.max && IMGQ.waiting.length) {
+    const img = IMGQ.waiting.shift();
+    if (!img.isConnected) { if (imgObserver) imgObserver.observe(img); continue; }
+    IMGQ.active++;
+    const done = () => { IMGQ.active--; pumpImgs(); };
+    img.addEventListener("load", done, { once: true });
+    img.addEventListener("error", done, { once: true });
+    img.src = img.dataset.src;
+  }
+}
+const imgObserver = typeof IntersectionObserver === "function"
+  ? new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) { imgObserver.unobserve(e.target); IMGQ.waiting.push(e.target); }
+    pumpImgs();
+  }, { rootMargin: "300px" })
+  : null;
+function lazyImg(src, attrs) {
+  const img = h("img", Object.assign({}, attrs, { "data-src": src }));
+  if (imgObserver) imgObserver.observe(img); else img.src = src;
+  return img;
 }
 
 function artPanel() {
@@ -382,7 +417,7 @@ function imgCard(it, fit, status, reload) {
     catch (e) { status.textContent = detail(e); }
   };
   const pic = it.previewable || it.replaced
-    ? h("img", { src: previewUrl(it.id, "current", 240), alt: it.label, loading: "lazy", title: "按一下看原圖", onclick: () => window.open(previewUrl(it.id, "original", 0), "_blank") })
+    ? lazyImg(previewUrl(it.id, "current", 240, it.v), { alt: it.label, title: "按一下看原圖", onclick: () => window.open(previewUrl(it.id, "original", 0, it.v), "_blank") })
     : h("div", { class: "noprev" }, "顯示卡壓縮格式，無法預覽");
   return h("figure", { class: "imgcard" + (it.replaced ? " changed" : "") }, pic,
     h("figcaption", {}, h("strong", { title: it.id }, it.label), h("div", { class: "muted" }, `${it.width}×${it.height} · ${it.format || ""}`),
@@ -441,8 +476,9 @@ async function restore() {
 
 // ------------------------------------------------------- AI change / fix
 function aiPanel() {
-  const ins = h("textarea", { rows: 3, placeholder: "想怎麼改？例如「鋼鐵之心太強了，傷害改成 6、升級加 2」「這個遺物每回合只觸發一次」。\n修 BUG 時可以寫你在遊戲裡看到的狀況，例如「拿到遺物後沒反應」，也可以留空。" });
+  const ins = h("textarea", { id: "rAiText", rows: 3, placeholder: "想怎麼改？例如「鋼鐵之心太強了，傷害改成 6、升級加 2」「這個遺物每回合只觸發一次」。\n修 BUG 時可以寫你在遊戲裡看到的狀況，例如「拿到遺物後沒反應」，也可以留空。" });
   const useLog = h("input", { type: "checkbox", checked: true });
+  ins.oninput = () => { if (!ins.value.trim()) R.aiFiles = []; };   // files picked from "模組內容" stay until cleared
   const out = h("div");
   const ask = async (mode, btn) => {
     if (mode === "modify" && !ins.value.trim()) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, "請先寫想怎麼改。")); return; }
@@ -452,7 +488,7 @@ function aiPanel() {
     try {
       R.prop = await rq(`/workspaces/${R.ws.id}/ai-fix`, { method: "POST",
         json: { mode, instructions: ins.value, use_log: useLog.checked, log_path: R.logPath, log_text: R.logText,
-          files: R.file ? [R.file.path] : [] } });
+          files: [...new Set([...(R.aiFiles || []), ...(R.file ? [R.file.path] : [])])] } });
       drawProposal(out);
     } catch (e) { out.innerHTML = ""; out.append(h("p", { class: "warnbox" }, detail(e))); }
     btn.disabled = false;

@@ -39,6 +39,7 @@ for k in ("STS2_GODOT", "STS2_IMAGE_API", "STS2_ILSPYCMD"):
 from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image  # noqa: E402
 
+from app.config import settings  # noqa: E402
 from app.importers import pck as P  # noqa: E402
 from app.main import app  # noqa: E402
 from app.repair import art, fix, workspace  # noqa: E402
@@ -238,9 +239,23 @@ def test_art_flow():
     imgs = ok(c.get("/api/repair/workspaces/ArtPack/images"))
     ids = {i["id"]: i for i in imgs["images"]}
     assert imgs["pck"] == "ArtPack.pck" and len(ids) == 3, ids
-    r = c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png", "max": 50})
-    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
-    assert Image.open(io.BytesIO(r.content)).size == (50, 38)
+    card_v = ids["res://ArtPack/images/card.png"]["v"]
+    r = c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png", "max": 50, "v": card_v})
+    assert r.status_code == 200 and r.headers["content-type"] == "image/webp", r.headers
+    assert "immutable" in r.headers["cache-control"] and Image.open(io.BytesIO(r.content)).size == (50, 38)
+    wsd = workspace.ws_dir(settings.data_dir, "ArtPack")
+    thumbs = list((wsd / "cache" / "thumbs").glob("*.webp"))
+    assert len(thumbs) == 1 and list((wsd / "cache").glob("images-*.json"))
+    # served from the cache: no decoding, no listing the pck again
+    real_decode, real_list = art.decode_item, art._list_images
+    art.decode_item = art._list_images = lambda *a: (_ for _ in ()).throw(AssertionError("not cached"))
+    art._LIST_CACHE.clear()   # the disk copy of the list must be enough
+    try:
+        assert c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png", "max": 50, "v": card_v}).content == r.content
+        assert ok(c.get("/api/repair/workspaces/ArtPack/images"))["images"][0]["v"]
+    finally:
+        art.decode_item, art._list_images = real_decode, real_list
+    assert c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png"}).headers["cache-control"] == "no-cache"
     assert c.post("/api/repair/workspaces/ArtPack/install-art").status_code == 409   # nothing changed yet
 
     # replace the card art with a picture of another size, and the GPU-compressed relic
@@ -255,6 +270,11 @@ def test_art_flow():
     assert bad.status_code == 400
     imgs = ok(c.get("/api/repair/workspaces/ArtPack/images"))
     assert sum(i["replaced"] for i in imgs["images"]) == 2
+    new_v = [i for i in imgs["images"] if i["id"] == "res://ArtPack/images/card.png"][0]["v"]
+    assert new_v != card_v   # a replaced picture gets a new URL, so the browser fetches it
+    th = Image.open(io.BytesIO(c.get("/api/repair/workspaces/ArtPack/images/preview",
+                                     params={"id": "res://ArtPack/images/card.png", "max": 50, "v": new_v}).content))
+    assert th.getpixel((25, 19))[:3] == (255, 255, 0) and len(list((wsd / "cache" / "thumbs").glob("*.webp"))) == 1
     cur = Image.open(io.BytesIO(c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png"}).content))
     orig = Image.open(io.BytesIO(c.get("/api/repair/workspaces/ArtPack/images/preview", params={"id": "res://ArtPack/images/card.png", "which": "original"}).content))
     assert cur.size == (100, 76) and cur.getpixel((50, 38))[:3] == (255, 255, 0) and cur.getpixel((2, 38))[3] == 0

@@ -52,4 +52,19 @@ for ver, prefix in ((2, "res://"), (3, "")):
     assert ev.loc_key == "MODA-OLD_WELL" and ev.title["eng"] == "Old Well", ev
     assert ev.pages[0].options[0].id == "DROP_COIN"
     print(f"pck v{ver}: ok ->", ev.id, r.report)
+    # the directory is cached per file and re-read when the file changes;
+    # a pck embedded after other bytes (as in an exported exe) is still found
+    from app.importers import pck as P
+    pk = d / "ModA.pck"
+    a1 = P.read_pack(pk)
+    assert P.read_pack(pk) is a1 and P.read_file(pk, a1.by_name()["res://ModA/images/x.png"]) == b"\x89PNG"
+    P.write_pack(pk, pk, {"res://ModA/images/x.png": b"\x89PNG-new"})
+    a2 = P.read_pack(pk)
+    assert a2 is not a1 and P.read_file(pk, a2.by_name()["res://ModA/images/x.png"]) == b"\x89PNG-new"
+    if ver == 2:   # v2 offsets are absolute unless flagged relative; v3 always relative, so only test v3 embedding
+        continue
+    emb = d / "game.exe"
+    emb.write_bytes(b"MZ" + b"\0" * 1000 + pk.read_bytes())
+    e = P.read_pack(emb)
+    assert e.start == 1002 and P.read_file(emb, e.by_name()["res://ModA/images/x.png"]) == b"\x89PNG-new"
 print("ALL OK")
