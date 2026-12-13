@@ -93,3 +93,6 @@ img.artcur { height: 90px; border-radius: 6px; border: 1px solid var(--line); }
 .cropper img { display: block; max-width: 100%; max-height: 50vh; }
 .cropsel { position: absolute; border: 2px solid var(--accent); box-shadow: 0 0 0 9999px rgba(0,0,0,.55); pointer-events: none; }
 .envrow.info .icon { color: var(--muted); }
+.badge.upd { color: #1a1408; background: var(--accent); border-color: var(--accent); cursor: pointer; font-weight: 600; }
+.commits { margin: 6px 0; padding-left: 18px; max-height: 260px; overflow: auto; }
+.commits li { margin: 3px 0; }

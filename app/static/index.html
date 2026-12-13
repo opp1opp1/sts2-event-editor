@@ -17,7 +17,9 @@
   <button id="btnBuild" class="primary" title="編譯、打包並複製到遊戲的 mods 資料夾">編譯並安裝到遊戲</button>
   <button id="btnPaths" title="遊戲、dotnet、Godot 的位置">路徑設定</button>
   <span class="grow"></span>
+  <button id="updBadge" class="badge upd" hidden title="按一下看新版內容">有新版可用</button>
   <span id="aiBadge" class="badge"></span>
+  <button id="btnUpdate" class="small" title="檢查 GitHub 上有沒有新版">檢查更新</button>
   <a href="/docs" target="_blank" class="muted">API 文件</a>
 </header>
 
@@ -77,6 +79,11 @@
 </dialog>
 
 <script src="/static/app.js"></script>
+<dialog id="updDlg" class="wide">
+  <div id="updBox"></div>
+</dialog>
+
 <script src="/static/build.js"></script>
+<script src="/static/update.js"></script>
 </body>
 </html>

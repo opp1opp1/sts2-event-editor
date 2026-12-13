@@ -21,4 +21,10 @@ if (-not (Test-Path $py)) {
     if (-not (Test-Path $py)) { Write-Error "Failed to create .venv" }
     & $py -m pip install -r requirements.txt
 }
-& $py -m uvicorn app.main:app --host 127.0.0.1 --port 8765
+# Exit code 3 means "updated, start the new version" (see app/updater.py).
+$env:STS2_SUPERVISED = "1"
+while ($true) {
+    & $py -m uvicorn app.main:app --host 127.0.0.1 --port 8765
+    if ($LASTEXITCODE -ne 3) { exit $LASTEXITCODE }
+    Write-Host "Restarting after update..."
+}

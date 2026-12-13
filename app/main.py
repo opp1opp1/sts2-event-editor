@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import images, importers, storage
+from . import images, importers, storage, updater
 from .ai import art as art_mod
 from .ai.client import AIError
 from .ai.generator import generate, image_api_ready
@@ -509,6 +509,51 @@ def latest_build(key: str) -> dict:
     if not jobs:
         raise HTTPException(404, "no build yet")
     return jobs[-1].to_dict()
+
+
+# ------------------------------------------------------------ updates
+
+class ApplyUpdate(BaseModel):
+    force: bool = Field(False, description="Overwrite program files you edited by hand (they are backed up first)")
+    restart: bool = Field(True, description="Restart the server afterwards when started by run.sh / run.ps1")
+
+
+@app.get("/api/update/status", tags=["update"])
+def update_status() -> dict:
+    """Installed version and how this copy can be updated (git or zip)."""
+    return updater.status()
+
+
+@app.get("/api/update/check", tags=["update"])
+async def update_check(refresh: bool = True) -> dict:
+    """Is there a newer version on GitHub (opp1opp1/sts2-event-editor, default
+    branch)? Lists the new commits. Changes nothing. `refresh=false` reuses a
+    result from the last hour."""
+    try:
+        return await asyncio.to_thread(updater.check, updater.ROOT, refresh)
+    except updater.UpdateError as e:
+        raise HTTPException(502, str(e)) from None
+
+
+@app.post("/api/update/apply", tags=["update"])
+async def update_apply(body: ApplyUpdate = Body(default_factory=ApplyUpdate)) -> dict:
+    """Download and install the newest version. Never touches .env, .venv or
+    data. Stops (blocked) if program files were edited by hand, unless
+    `force`. Installs packages when requirements.txt changed. Then restarts
+    the server if it was started by run.sh / run.ps1 (`restart: "auto"`);
+    otherwise `restart: "manual"` means close and start it again."""
+    busy = "有模組正在編譯，等編譯結束再更新" if any(j.status == "running" for j in _jobs.values()) else None
+    try:
+        res = await asyncio.to_thread(updater.apply, updater.ROOT, body.force, busy)
+    except updater.UpdateError as e:
+        raise HTTPException(409, str(e)) from None
+    if res.get("updated"):
+        if body.restart and updater.supervised():
+            res["restart"] = "auto"
+            updater.schedule_restart()
+        else:
+            res["restart"] = "manual"
+    return res
 
 
 # --------------------------------------------------------------- GUI

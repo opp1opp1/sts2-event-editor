@@ -95,6 +95,9 @@ curl -s -X POST $B/projects/BoshEvents/relics/HummingGem/art -H 'Content-Type: a
 curl -s        $B/build/environment
 curl -s -X POST $B/projects/BoshEvents/build -H 'Content-Type: application/json' -d '{"wait":true}'
 # 或不等：拿 id 後輪詢 GET $B/build/jobs/<id>?since=<next>
+# 檢查更新、安裝新版（force=true 會先備份你改過的程式檔再覆蓋）
+curl -s        $B/update/check
+curl -s -X POST $B/update/apply -H 'Content-Type: application/json' -d '{"force":false}'
 ```
 
 `generate` 加 `"save": false` 可以只看結果不存檔。設定 `STS2_EDITOR_TOKEN` 後每個請求都要帶 `Authorization: Bearer <token>`。
@@ -137,12 +140,26 @@ curl -s -X POST $B/projects/BoshEvents/build -H 'Content-Type: application/json'
 - 沒設定：從專案上傳過的圖片（或新上傳一張）選一張，在圖上拖曳選範圍。卡圖固定 1000:760、遺物固定 1:1，事件圖不限。
 - 每次都存成新檔，舊圖保留，「復原上一張」可以換回來。
 
+## 檢查更新
+
+右上角的「檢查更新」會去問 GitHub 上 `opp1opp1/sts2-event-editor` 的預設分支有沒有新版，列出新版的 commit 訊息，再按「下載並更新」就裝好。開網頁時也會在背景檢查，有新版會在右上角出現「有新版可用」（設 `STS2_UPDATE_CHECK=0` 可關掉）。更新來源只有這個 repo，不接受其他網址。
+
+- **用 git clone 下來的**：用 `git fetch` + 快轉合併。你自己的 commit 不會被蓋掉，有的話會請你手動 `git pull`。
+- **用 zip 解壓的**：下載該版本的 zip，只換程式檔。zip 裡的 `.update-manifest.json` 記了每個檔案原本的樣子，用來判斷你有沒有手改過。
+- 不會動：`.env`、`.venv`、`data/`（和 `STS2_DATA_DIR` 指的資料夾）、你自己加的檔案。
+- 你手改過的程式檔：先停下來列給你看；按「備份後強制更新」才會覆蓋，舊檔備份在 `data/update-backups/<時間>/`。
+- `requirements.txt` 有變：自動 `pip install -r requirements.txt`。
+- 更新後：用 `run.ps1`／`run.sh` 啟動的會自動重啟，網頁自己重新整理。用其他方式啟動的，請關掉再重開。
+
+做發布用的 zip：`python tools/build_zip.py`（要先 commit，zip 會帶上 manifest）。
+
 ## 測試
 
 ```bash
 python3 tests/test_flow.py   # 建立→生成→手改→匯出→再匯入→AI 修改→新增事件 B→當成外來原始碼匯入
 python3 tests/test_pck.py    # 已編譯模組（pck v2/v3）匯入
 python3 tests/test_build.py  # 模擬 Steam、dotnet、Godot：偵測、一鍵編譯安裝、錯誤解析、取消；重新生成圖片
+python3 tests/test_update.py # 檢查更新：zip 版、git 版、手改檔案保護、API
 ```
 
 都用離線示範模式，不需要金鑰。`test_build.py` 用假的 dotnet／Godot 執行檔，所以真正的編譯還要在你的電腦上跑一次。

@@ -80,6 +80,7 @@ class Settings:
             "image_model": self.image_model,
             "image_ready": self.image_api != "none" and bool(self.image_model),
             "data_dir": str(self.data_dir),
+            "update_check": os.environ.get("STS2_UPDATE_CHECK", "1") != "0",
         }
 
 
